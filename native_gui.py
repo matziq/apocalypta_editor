@@ -1138,7 +1138,7 @@ class EditorGUI(tk.Tk):
 
         tree.bind("<<TreeviewSelect>>", select_from_list)
         canvas.tag_bind("map-marker", "<Button-1>", select_marker)
-        view = {"span": 1.0, "short": 1}
+        view = {"span": 1.0, "short": 1, "half_x": 0.0, "half_z": 0.0}
         drag = {"start": None, "moved": False}
 
         def start_drag(event):
@@ -1157,9 +1157,18 @@ class EditorGUI(tk.Tk):
                 drag["moved"] = True
                 canvas.configure(cursor="fleur")
             scale = view["span"] / view["short"]
-            # Keep the view center inside the plotted extent so content cannot be lost.
-            zoom_center = (min(max(cx - dx * scale, min(xs)), max(xs)),
-                           min(max(cz + dy * scale, min(zs)), max(zs)))
+            want_x, want_z = cx - dx * scale, cz + dy * scale
+            half_x, half_z = view["half_x"], view["half_z"]
+
+            def nearest_center(bx, bz):
+                return (min(max(want_x, bx - half_x), bx + half_x),
+                        min(max(want_z, bz - half_z), bz + half_z))
+
+            # Keep at least one plotted marker fully on screen: stop at the closest
+            # center that still shows some point, instead of clamping each axis alone.
+            zoom_center = min((nearest_center(bx, bz) for bx, bz in bounds),
+                              key=lambda c: math.hypot(c[0] - want_x, c[1] - want_z),
+                              default=(cx, cz))
             draw()
 
         def end_drag(_event):
@@ -1190,7 +1199,11 @@ class EditorGUI(tk.Tk):
             if player_view:
                 span = min(span, 1280 / unit)
             span /= 2 ** zoom_level
-            view.update(span=span, short=short_side)
+            # Viewport half-extents in normalized world units, inset so a whole marker
+            # (player circle radius 16 plus outline) stays on screen.
+            view.update(span=span, short=short_side,
+                        half_x=max(0.0, width / 2 - 20) * span / short_side,
+                        half_z=max(0.0, height / 2 - 20) * span / short_side)
 
             def screen(p):
                 dx = (p["x"] / unit - zoom_center[0]) / span

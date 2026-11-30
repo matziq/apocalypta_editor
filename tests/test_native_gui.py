@@ -122,6 +122,53 @@ class NativeGuiTests(unittest.TestCase):
             widgets.extend(widget.winfo_children())
         raise AssertionError(f"Missing widget: {widget_class}")
 
+    @staticmethod
+    def fully_visible_markers(canvas):
+        # The first canvas item of each marker tag is its circle; require the whole circle on screen.
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        tags = {tag for item in canvas.find_withtag("map-marker") for tag in canvas.gettags(item)
+                if tag == "player" or tag.startswith("item")}
+        return sorted(tag for tag in tags
+                      if (lambda c: c and c[0] >= 0 and c[1] >= 0 and c[2] <= width and c[3] <= height)(
+                          canvas.coords(tag)))
+
+    def test_map_drag_keeps_a_marker_on_screen_at_diagonal_extremes(self):
+        data = json.loads(synthetic_save())
+        items = data["newGOArray_Items"]["value"]["array"]
+        # Opposite corners: clamping X and Z separately could center on an empty corner.
+        corners = ((-100, 100), (100, -100), (-100, 100), (100, -100))
+        for item, (x, z) in zip(items, corners):
+            item["components"][0].update(parent=None, localPosition={"x": x, "y": 0, "z": z})
+        data["Player"]["value"]["objs"]["Player"]["components"][0]["localPosition"] = {"x": -100, "y": 0, "z": 100}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = json.dumps(data).encode("utf-8")
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.update()
+                app.show_task("Item Map")
+                app.update()
+                canvas = app.map_canvas
+                for _ in range(4):
+                    self.button(app, "Zoom in").invoke()
+                start = (canvas.winfo_width() // 2, canvas.winfo_height() // 2)
+                for dx, dy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    with self.subTest(direction=(dx, dy)):
+                        canvas.event_generate("<ButtonPress-1>", x=start[0], y=start[1])
+                        for step in range(1, 6):
+                            canvas.event_generate("<B1-Motion>", x=start[0] + dx * 5000 * step,
+                                                  y=start[1] + dy * 5000 * step)
+                        canvas.event_generate("<ButtonRelease-1>", x=start[0] + dx * 25000,
+                                              y=start[1] + dy * 25000)
+                        self.assertTrue(self.fully_visible_markers(canvas))
+                        self.assertEqual(canvas.cget("cursor"), "")
+                self.assertEqual(app.model.changes(), {})
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                app.destroy()
     def test_only_normal_entry_point_requests_maximized_start(self):
         with patch.object(sys, "argv", ["native_gui.py"]), \
                 patch("native_gui.ctypes.windll") as windows, \
@@ -995,15 +1042,9 @@ class NativeGuiTests(unittest.TestCase):
                 self.assertEqual(tree.selection(), ("1",))
                 self.assertEqual(canvas.cget("cursor"), "")
                 drag(100000, 100000)
-                visible = [center(tag) for tag in ("item0", "item1", "item2", "item3", "player")
-                           if canvas.coords(tag)]
-                self.assertAlmostEqual(min(x for x, _ in visible), canvas.winfo_width() / 2)
-                self.assertAlmostEqual(min(y for _, y in visible), canvas.winfo_height() / 2)
+                self.assertTrue(self.fully_visible_markers(canvas))
                 drag(-100000, -100000)
-                visible = [center(tag) for tag in ("item0", "item1", "item2", "item3", "player")
-                           if canvas.coords(tag)]
-                self.assertAlmostEqual(max(x for x, _ in visible), canvas.winfo_width() / 2)
-                self.assertAlmostEqual(max(y for _, y in visible), canvas.winfo_height() / 2)
+                self.assertTrue(self.fully_visible_markers(canvas))
                 self.button(app, "Fit map").invoke()
                 self.assertAlmostEqual(spacing(), full_spacing)
                 self.button(app, "Zoom to player").invoke()
