@@ -1001,6 +1001,19 @@ class EditorGUI(tk.Tk):
             button.pack(side="left", padx=(0, 5))
         if player is None:
             player_button.state(["disabled"])
+
+        def wheel_zoom(event):
+            # Windows/macOS report delta; X11 reports Button-4 (up) / Button-5 (down).
+            up = event.delta > 0 if getattr(event, "num", None) not in (4, 5) else event.num == 4
+            if event.delta == 0 and getattr(event, "num", None) not in (4, 5):
+                return "break"
+            button = zoom_in if up else zoom_out
+            if button.instate(["!disabled"]):
+                zoom(1 if up else -1)
+            return "break"
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            canvas.bind(sequence, wheel_zoom)
         tree.configure(columns=("position", "location"), selectmode="browse")
         tree.column("#0", minwidth=100, width=180)
         tree.column("position", minwidth=90, width=150)
