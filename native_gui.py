@@ -1138,6 +1138,38 @@ class EditorGUI(tk.Tk):
 
         tree.bind("<<TreeviewSelect>>", select_from_list)
         canvas.tag_bind("map-marker", "<Button-1>", select_marker)
+        view = {"span": 1.0, "short": 1}
+        drag = {"start": None, "moved": False}
+
+        def start_drag(event):
+            drag["start"], drag["moved"] = (event.x, event.y, zoom_center), False
+
+        def drag_map(event):
+            nonlocal zoom_center
+            if drag["start"] is None or not zoom_level:
+                return
+            x0, y0, (cx, cz) = drag["start"]
+            dx, dy = event.x - x0, event.y - y0
+            # Small movements stay clicks so marker selection is not disturbed.
+            if not drag["moved"] and math.hypot(dx, dy) < 4:
+                return
+            if not drag["moved"]:
+                drag["moved"] = True
+                canvas.configure(cursor="fleur")
+            scale = view["span"] / view["short"]
+            # Keep the view center inside the plotted extent so content cannot be lost.
+            zoom_center = (min(max(cx - dx * scale, min(xs)), max(xs)),
+                           min(max(cz + dy * scale, min(zs)), max(zs)))
+            draw()
+
+        def end_drag(_event):
+            if drag["moved"]:
+                canvas.configure(cursor="")
+            drag["start"], drag["moved"] = None, False
+
+        canvas.bind("<ButtonPress-1>", start_drag)
+        canvas.bind("<B1-Motion>", drag_map)
+        canvas.bind("<ButtonRelease-1>", end_drag)
 
         def draw(_event=None):
             zoom_in.state(["!disabled"] if points and zoom_level < 6 else ["disabled"])
@@ -1158,6 +1190,7 @@ class EditorGUI(tk.Tk):
             if player_view:
                 span = min(span, 1280 / unit)
             span /= 2 ** zoom_level
+            view.update(span=span, short=short_side)
 
             def screen(p):
                 dx = (p["x"] / unit - zoom_center[0]) / span
