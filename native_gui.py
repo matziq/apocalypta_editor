@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import subprocess
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -17,6 +18,7 @@ from editor_storage import EditorStorage
 from es3_document import serialize_document
 from es3_parser import at
 from native_theme import THEME_LABELS, apply as apply_theme
+from save_transfer import ONEDRIVE_SAVES, prepare_transfer, transfer_saves
 
 
 def game_save_folder() -> Path:
@@ -179,6 +181,12 @@ class EditorGUI(tk.Tk):
         ttk.Button(row, text="Apply", command=self.apply_limit).pack(side="left", padx=5)
         ttk.Button(row, text="Prune now", command=self.prune).pack(side="left")
         ttk.Label(row, textvariable=self.warning_var, style="Danger.TLabel").pack(side="left", padx=8)
+        transfer_row = ttk.Frame(setup)
+        transfer_row.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        ttk.Button(transfer_row, text="Export Saves to OneDrive",
+                   command=lambda: self.transfer_onedrive(importing=False)).pack(side="left")
+        ttk.Button(transfer_row, text="Import Saves from OneDrive",
+                   command=lambda: self.transfer_onedrive(importing=True)).pack(side="left", padx=5)
         nav = ttk.Frame(shell)
         nav.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         ttk.Label(nav, text="Choose a task:").pack(side="left", padx=(0, 8))
@@ -375,6 +383,51 @@ class EditorGUI(tk.Tk):
                                           **location)
         if path:
             self.open_path(Path(path))
+
+    def transfer_onedrive(self, *, importing):
+        if self.pending_autosave:
+            self.after_cancel(self.pending_autosave)
+            self.pending_autosave = None
+        if self.uncommitted or (self.model and self.model.drafts):
+            self.error("Unsaved edits", "Save or reset all drafts before transferring saves.")
+            return
+        try:
+            if not ONEDRIVE_SAVES.parents[2].is_dir():
+                raise OSError("D:\\OneDrive was not found. Set up OneDrive at that location before transferring saves.")
+            local = self.storage.source.path.parent if self.storage.source else game_save_folder()
+            if not local.is_dir():
+                selected = filedialog.askdirectory(
+                    parent=self, title="Choose this computer's Apocalypter save folder")
+                if not selected:
+                    return
+                local = Path(selected)
+            source, destination = (ONEDRIVE_SAVES, local) if importing else (local, ONEDRIVE_SAVES)
+            plan = prepare_transfer(source, destination)
+            overwritten = {entry.name.casefold() for entry in plan.existing}
+            count = sum(entry.name.casefold() in overwritten for entry in plan.files)
+            if not messagebox.askyesno(
+                    "Confirm save import" if importing else "Confirm save export",
+                    f"Copy all {len(plan.files)} game save files, including settings?\n\n"
+                    f"From: {source}\nTo: {destination}\n\n"
+                    f"{count} existing files will be overwritten after verified backups, "
+                    "even if editor backups are disabled. Destination-only slots are kept.\n"
+                    "Keep the game closed on both computers. Wait for OneDrive to finish syncing.",
+                    parent=self, default="no"):
+                return
+            # An import may partially replace files. Never retain a stale editable baseline.
+            if importing:
+                self.model = None
+                self.storage.source = None
+                self.path_var.set("")
+                self.uncommitted.clear()
+                self.show_task(self.active_task)
+            transferred = transfer_saves(plan, confirmed=True)
+            self.status_var.set(
+                f"{'Imported' if importing else 'Exported'} {transferred} save files to {destination}. "
+                + ("Use Browse or Load newest to open an imported slot. " if importing else "")
+                + "Wait for OneDrive sync; destination-only slots were kept.")
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as exc:
+            self.error("Save transfer failed", exc)
 
     def load_latest(self):
         folder = game_save_folder()

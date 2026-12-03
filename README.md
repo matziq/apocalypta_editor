@@ -4,7 +4,7 @@ A native Windows editor for Apocalypter's text-based Easy Save 3 / ES3PlayMaker 
 
 ## Quick start (standalone)
 
-1. Close Apocalypter and download `ApocalypterSaveEditor.exe` from the v2.0.4 or later GitHub release. No Python or browser is needed.
+1. Close Apocalypter and download `ApocalypterSaveEditor.exe` from the v2.0.5 or later GitHub release. No Python or browser is needed.
 2. Start the exe. It opens the newest numbered `SaveGameN.es3` in `%USERPROFILE%\AppData\LocalLow\SawyerK Games\Apocalypter`. **Browse...** starts in that same folder when it exists; use it to choose a slot or `SaveSettings.es3`. Autoload excludes settings, backups, and exported copies.
 3. Choose a task, select a row, and edit its supported values. Hover over controls or rows for help; use **Quick start help** for a short walkthrough.
 4. Choose **Save changes**, check the displayed destination, and confirm the overwrite. Alternatively, explicitly enable **Autosave on change** or use **More actions** to review, reset, or export drafts. Exports require a new filename and never replace an existing file.
@@ -14,6 +14,40 @@ Keep the game closed while editing. Verify the result in the game after making y
 When you save or autosave a numbered slot, the editor also updates its Load-menu date in the sibling `SaveSettings.es3` using the slot's local modification time. The editor backs up the settings file under the same retention limit before changing the date, unless backups are disabled. If the file or date field is missing or unsupported, the slot still saves and the status bar reports that the menu date could not be updated. Exports do not change the date.
 
 The exe is unsigned, so Windows SmartScreen may warn. Choose **More info**, then **Run anyway**, or run from source with `run.bat`.
+
+The v2.0.5 executable builds successfully, but its runtime smoke test on the build
+machine was blocked by Windows Enterprise Code Integrity rejecting the bundled
+`python312.dll` (events 3033/3077). Source-mode smoke verification passed. Do not
+disable security policy; use `run.bat` where the installed Python is permitted.
+
+## OneDrive save transfer
+
+**Export Saves to OneDrive** copies the complete save set from the opened save's folder
+(or this computer's discovered LocalLow save folder) to
+`D:\OneDrive\Documents\My Games\Apocalypta`. **Import Saves from OneDrive** copies
+that set back to the local folder on the other computer. If no local folder exists,
+choose the intended game save folder. You can import before opening a save.
+
+The set is every `SaveGameN.es3` slot plus `SaveSettings.es3`, which contains shared
+settings and Load-menu dates. Both kinds must be present. The flat game-relative
+layout, file bytes, and modification times are preserved; backups, exported copies,
+logs, and editor files are excluded. This set is supported by repository save
+discovery and the existing slot timestamp implementation; cross-computer loading
+in the game has not been verified.
+
+Close the game on **both** computers, save or reset drafts, and finish OneDrive sync
+before importing. Transfers detect a locally running Apocalypter and fail closed
+if process inspection fails. Each operation confirms the source, destination, and
+overwrite count. Every overwritten file gets a verified timestamped sibling backup,
+even with the editor backup limit set to zero; transfer never prunes these backups.
+Destination-only slots are **not deleted** and may remain the newest local slot.
+After import, use Browse or Load newest to open a slot explicitly.
+
+All files are validated and staged and all replacement backups are verified before
+replacement starts. Each individual replacement is atomic, but the complete set is
+not a filesystem transaction. A failure reports the replaced/copied count and backup
+paths; do not load a partial set until you retry successfully or restore the backups.
+OneDrive synchronization is external and is not guaranteed by a successful local copy.
 
 ## Screenshots
 

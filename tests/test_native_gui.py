@@ -21,6 +21,55 @@ from windows_file_safety import replace_file
 
 
 class NativeGuiTests(unittest.TestCase):
+    def test_onedrive_import_before_open_and_export_from_selected_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "local"
+            cloud = root / "OneDrive" / "Documents" / "My Games" / "Apocalypta"
+            cloud.mkdir(parents=True)
+            for name, content in (("SaveGame1.es3", GAME.encode("utf-8")),
+                                  ("SaveSettings.es3", SLOT_SETTINGS)):
+                (cloud / name).write_bytes(content)
+            app = EditorGUI(root / "settings.json", root / "legacy", discover_latest=False)
+            app.withdraw()
+            try:
+                with patch("native_gui.ONEDRIVE_SAVES", cloud), \
+                        patch("native_gui.game_save_folder", return_value=local), \
+                        patch("native_gui.filedialog.askdirectory", return_value=str(local)), \
+                        patch("save_transfer.require_game_closed"), \
+                        patch("native_gui.messagebox.askyesno", return_value=True), \
+                        patch("native_gui.messagebox.showerror") as error:
+                    self.button(app, "Import Saves from OneDrive").invoke()
+                    error.assert_not_called()
+                    self.assertIsNone(app.model)
+                    self.assertEqual((local / "SaveGame1.es3").read_bytes(), GAME.encode("utf-8"))
+                    self.assertIn("Imported 2", app.status_var.get())
+                    app.open_path(local / "SaveGame1.es3")
+                    self.button(app, "Export Saves to OneDrive").invoke()
+                    self.assertIn("Exported 2", app.status_var.get())
+                    error.assert_not_called()
+            finally:
+                app.destroy()
+
+    def test_onedrive_buttons_and_unsaved_drafts_block_transfer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            path.write_bytes(GAME.encode("utf-8"))
+            app = EditorGUI(root / "settings.json", root / "legacy", discover_latest=False)
+            app.withdraw()
+            try:
+                app.open_path(path)
+                app.model.drafts["Player.Health"] = "75"
+                for label in ("Export Saves to OneDrive", "Import Saves from OneDrive"):
+                    with patch("native_gui.prepare_transfer") as prepare, \
+                            patch("native_gui.messagebox.showerror") as error:
+                        self.button(app, label).invoke()
+                        prepare.assert_not_called()
+                        error.assert_called_once()
+            finally:
+                app.destroy()
+
     def test_map_relative_distance_and_axis_bearing(self):
         player = {"x": 10, "z": 20}
         for point, distance, direction, bearing in (
