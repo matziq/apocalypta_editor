@@ -4,8 +4,8 @@ A native Windows editor for Apocalypter's text-based Easy Save 3 / ES3PlayMaker 
 
 ## Quick start (standalone)
 
-1. Close Apocalypter and download `ApocalypterSaveEditor.exe` from the v2.0.5 or later GitHub release. No Python or browser is needed.
-2. Start the exe. It opens the newest numbered `SaveGameN.es3` in `%USERPROFILE%\AppData\LocalLow\SawyerK Games\Apocalypter`. **Browse...** starts in that same folder when it exists; use it to choose a slot or `SaveSettings.es3`. Autoload excludes settings, backups, and exported copies.
+1. Close Apocalypter, download `ApocalypterSaveEditor.zip` from the v2.0.6 or later GitHub release, and extract the whole `ApocalypterSaveEditor` folder. No Python or browser is needed.
+2. Start `ApocalypterSaveEditor.exe` inside that folder; keep it with its `_internal` folder. It opens the newest numbered `SaveGameN.es3` in `%USERPROFILE%\AppData\LocalLow\SawyerK Games\Apocalypter`. **Browse...** starts in that same folder when it exists; use it to choose a slot or `SaveSettings.es3`. Autoload excludes settings, backups, and exported copies.
 3. Choose a task, select a row, and edit its supported values. Hover over controls or rows for help; use **Quick start help** for a short walkthrough.
 4. Choose **Save changes**, check the displayed destination, and confirm the overwrite. Alternatively, explicitly enable **Autosave on change** or use **More actions** to review, reset, or export drafts. Exports require a new filename and never replace an existing file.
 
@@ -15,10 +15,11 @@ When you save or autosave a numbered slot, the editor also updates its Load-menu
 
 The exe is unsigned, so Windows SmartScreen may warn. Choose **More info**, then **Run anyway**, or run from source with `run.bat`.
 
-The v2.0.5 executable builds successfully, but its runtime smoke test on the build
-machine was blocked by Windows Enterprise Code Integrity rejecting the bundled
-`python312.dll` (events 3033/3077). Source-mode smoke verification passed. Do not
-disable security policy; use `run.bat` where the installed Python is permitted.
+Since v2.0.6 the standalone build is one folder rather than a single exe. The v2.0.5
+single-file exe extracted `python312.dll` under `%TEMP%`, where Windows Enterprise Code
+Integrity blocked it (event 3077) on the build machine; the one-folder build loads its
+DLLs from beside the exe and passed its launch smoke test there. Do not disable
+security policy; if your policy still blocks it, use `run.bat`.
 
 ## OneDrive save transfer
 
@@ -72,7 +73,7 @@ py -3.12 -m pip install -r requirements-build.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-The result is `dist\ApocalypterSaveEditor.exe`. Run the synthetic regression suite with `py -3.12 -m unittest discover -s tests -p "test_*.py"`. Tests never write to real saves.
+The result is `dist\ApocalypterSaveEditor\ApocalypterSaveEditor.exe` plus the release archive `dist\ApocalypterSaveEditor.zip`. Run the synthetic regression suite with `py -3.12 -m unittest discover -s tests -p "test_*.py"`. Tests never write to real saves.
 
 The frozen parity corpus records 459 synthetic inspections and serializations from the prior JavaScript engine at commit `b3001809485f4a39078faa8fb24a8ecff137e82b`; the native tests also check parser, validation, bulk actions, backups, and desktop behavior.
 
