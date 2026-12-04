@@ -33,8 +33,8 @@ opening a save.
 Each transfer copies exactly two files: the newest numbered `SaveGameN.es3` slot
 (chosen like **Load newest**: latest modification time, then name order) and
 `SaveSettings.es3`, which contains shared settings and Load-menu dates and is
-required alongside the slot. Both must be present. File names, bytes, and
-modification times are preserved. Older slots, backups (`.bak`), exported copies,
+required alongside the slot. Both must be present. File names and bytes are
+preserved; modification times are too, except as noted below for exports. Older slots, backups (`.bak`), exported copies,
 logs, and editor files are never copied.
 
 Close the game on **both** computers, save or reset drafts, and finish OneDrive sync
@@ -46,9 +46,11 @@ the originals). **Import** gives every overwritten local file a verified timesta
 sibling backup, even with the editor backup limit set to zero; transfer never prunes
 these backups. Transfers never delete files: other slots in either folder, and any
 files left in OneDrive by earlier v2.0.5/v2.0.6 full-set exports (including backups),
-stay until you remove them yourself. They are ignored unless an older-export slot is
-still the newest one there. Destination-only local slots may remain the newest local
-slot. After import, use Browse or Load newest to open a slot explicitly.
+stay until you remove them yourself. So that a later import always picks the slot
+you just exported, export gives the OneDrive copy a modification time two seconds
+after any other slot there when an older slot (for example from another computer)
+has a newer time; otherwise the original time is kept. Destination-only local slots
+may remain the newest local slot. After import, use Browse or Load newest to open a slot explicitly.
 
 Both files are validated and staged, and import backups are verified, before
 replacement starts. Each individual replacement is atomic, but the pair is not a

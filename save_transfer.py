@@ -54,7 +54,11 @@ class Transfer:
     destination: Path
     files: tuple[SaveFile, ...]
     existing: tuple[SaveFile, ...]
-    backup: bool = True
+    export: bool = False
+
+    @property
+    def backup(self) -> bool:
+        return not self.export
 
 
 def _snapshot(folder: Path, *, complete: bool,
@@ -95,16 +99,25 @@ def _names(files: tuple[SaveFile, ...]) -> frozenset[str]:
     return frozenset(f.name.casefold() for f in files)
 
 
-def prepare_transfer(source: Path, destination: Path, *, backup: bool = True) -> Transfer:
-    """Plan copying the newest slot and settings. Exports pass backup=False so no
-    backup files are written to the shared OneDrive folder."""
+def _newest_other_slot_ns(folder: Path, exclude: str) -> int:
+    newest = 0
+    for path in folder.iterdir():
+        if (SAVE_NAME.fullmatch(path.name) and path.name.casefold() != exclude
+                and path.name.casefold() != "savesettings.es3" and path.is_file()):
+            newest = max(newest, path.stat().st_mtime_ns)
+    return newest
+
+
+def prepare_transfer(source: Path, destination: Path, *, export: bool = False) -> Transfer:
+    """Plan copying the newest slot and settings. Exports write no backup files to
+    the shared OneDrive folder and keep the exported slot newest there."""
     require_game_closed()
     source, destination = source.absolute(), destination.absolute()
     if source == destination or source in destination.parents or destination in source.parents:
         raise ValueError("Source and destination save folders must be separate.")
     files = _latest_set(source)
     return Transfer(source, destination, files,
-                    _snapshot(destination, complete=False, names=_names(files)), backup)
+                    _snapshot(destination, complete=False, names=_names(files)), export)
 
 
 def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
@@ -134,6 +147,15 @@ def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
                     protection.enter_context(hold_unchanged(backup, fingerprint(backup)))
                     if digest(read_bounded(backup)) != digest(previous.content):
                         raise OSError(f"Recovery backup changed: {backup}")
+            # Older slots left by earlier exports are kept, so an export must stay the
+            # newest slot there; otherwise a later import could pick a stale slot.
+            slot = plan.files[0]
+            slot_mtime = slot.mtime_ns
+            if plan.export:
+                newest_other = _newest_other_slot_ns(plan.destination, slot.name.casefold())
+                if slot_mtime <= newest_other:
+                    # Two seconds survives FAT and NTFS timestamp rounding.
+                    slot_mtime = newest_other + 2_000_000_000
             staged = []
             for entry in plan.files:
                 temporary = plan.destination / f".apocalypter-{uuid.uuid4().hex}.tmp"
@@ -142,7 +164,8 @@ def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
                     stream.write(entry.content)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.utime(temporary, ns=(entry.mtime_ns, entry.mtime_ns))
+                mtime = slot_mtime if entry is slot else entry.mtime_ns
+                os.utime(temporary, ns=(mtime, mtime))
                 if read_bounded(temporary) != entry.content:
                     raise OSError(f"Staged copy verification failed: {entry.name}")
                 staged.append((entry, temporary))

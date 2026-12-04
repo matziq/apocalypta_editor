@@ -37,7 +37,7 @@ class SaveTransferTests(unittest.TestCase):
         nested = self.source / "backups"
         nested.mkdir()
         (nested / "SaveGame2.es3").write_bytes(SAVE)
-        plan = prepare_transfer(self.source, self.destination, backup=False)
+        plan = prepare_transfer(self.source, self.destination, export=True)
         self.assertEqual(transfer_saves(plan, confirmed=True), 2)
         self.assertEqual({p.name for p in self.destination.iterdir()},
                          {"SaveGame10.es3", "SaveSettings.es3"})
@@ -67,13 +67,25 @@ class SaveTransferTests(unittest.TestCase):
         for name in ("SaveGame10.es3", "SaveSettings.es3", "SaveGame3.es3"):
             (self.destination / name).write_bytes(SAVE + b"\n")
         (self.destination / "SaveGame3.es3.old.bak").write_bytes(b"stale")
-        plan = prepare_transfer(self.source, self.destination, backup=False)
+        plan = prepare_transfer(self.source, self.destination, export=True)
         self.assertEqual(transfer_saves(plan, confirmed=True), 2)
         self.assertEqual({p.name for p in self.destination.iterdir()},
                          {"SaveGame10.es3", "SaveSettings.es3", "SaveGame3.es3",
                           "SaveGame3.es3.old.bak"})
         self.assertEqual((self.destination / "SaveGame10.es3").read_bytes(), SAVE + b" ")
         self.assertEqual((self.destination / "SaveGame3.es3").read_bytes(), SAVE + b"\n")
+
+    def test_export_stays_newest_over_stale_newer_cloud_slot(self):
+        self.destination.mkdir()
+        stale = self.destination / "SaveGame5.es3"
+        stale.write_bytes(SAVE + b"\n")
+        os.utime(stale, ns=(NEWER + 10**9, NEWER + 10**9))
+        self.assertEqual(transfer_saves(prepare_transfer(self.source, self.destination,
+                                                         export=True), confirmed=True), 2)
+        self.assertEqual(stale.read_bytes(), SAVE + b"\n")
+        self.assertEqual((self.destination / "SaveGame10.es3").stat().st_mtime_ns, NEWER + 3 * 10**9)
+        imported = prepare_transfer(self.destination, self.root / "other-computer")
+        self.assertEqual(imported.files[0].name, "SaveGame10.es3")
 
     def test_newest_slot_matches_load_newest_tie_break(self):
         os.utime(self.source / "SaveGame10.es3", ns=(OLDER, OLDER))

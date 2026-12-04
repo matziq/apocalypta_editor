@@ -402,7 +402,7 @@ class EditorGUI(tk.Tk):
                     return
                 local = Path(selected)
             source, destination = (ONEDRIVE_SAVES, local) if importing else (local, ONEDRIVE_SAVES)
-            plan = prepare_transfer(source, destination, backup=importing)
+            plan = prepare_transfer(source, destination, export=not importing)
             overwritten = {entry.name.casefold() for entry in plan.existing}
             count = sum(entry.name.casefold() in overwritten for entry in plan.files)
             if not messagebox.askyesno(
