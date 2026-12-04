@@ -47,6 +47,8 @@ class NativeGuiTests(unittest.TestCase):
                     app.open_path(local / "SaveGame1.es3")
                     self.button(app, "Export Saves to OneDrive").invoke()
                     self.assertIn("Exported 2", app.status_var.get())
+                    self.assertEqual(sorted(p.name for p in cloud.iterdir()),
+                                     ["SaveGame1.es3", "SaveSettings.es3"])
                     error.assert_not_called()
             finally:
                 app.destroy()

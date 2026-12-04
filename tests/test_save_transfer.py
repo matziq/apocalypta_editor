@@ -11,6 +11,9 @@ from test_native_storage import SAVE, SLOT_SETTINGS
 from windows_file_safety import replace_file
 
 
+OLDER, NEWER = 1700000000000000000, 1800000000000000000
+
+
 class SaveTransferTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -22,41 +25,60 @@ class SaveTransferTests(unittest.TestCase):
         (self.source / "SaveGame1.es3").write_bytes(SAVE)
         (self.source / "SaveGame10.es3").write_bytes(SAVE + b" ")
         (self.source / "SaveSettings.es3").write_bytes(SLOT_SETTINGS)
+        os.utime(self.source / "SaveGame1.es3", ns=(OLDER, OLDER))
+        os.utime(self.source / "SaveGame10.es3", ns=(NEWER, NEWER))
         self.guard = patch("save_transfer.require_game_closed")
         self.closed = self.guard.start()
         self.addCleanup(self.guard.stop)
 
-    def test_roundtrip_complete_set_excludes_artifacts_and_preserves_times(self):
+    def test_roundtrip_newest_slot_and_settings_only_excludes_artifacts(self):
         for name in ("SaveGame1.es3.old.bak", "export.es3", "editor_settings.json", "Player.log"):
             (self.source / name).write_bytes(b"not a save")
         nested = self.source / "backups"
         nested.mkdir()
         (nested / "SaveGame2.es3").write_bytes(SAVE)
-        os.utime(self.source / "SaveGame1.es3", ns=(1700000000000000000, 1700000000000000000))
-        plan = prepare_transfer(self.source, self.destination)
-        self.assertEqual(transfer_saves(plan, confirmed=True), 3)
+        plan = prepare_transfer(self.source, self.destination, backup=False)
+        self.assertEqual(transfer_saves(plan, confirmed=True), 2)
         self.assertEqual({p.name for p in self.destination.iterdir()},
-                         {"SaveGame1.es3", "SaveGame10.es3", "SaveSettings.es3"})
+                         {"SaveGame10.es3", "SaveSettings.es3"})
         for entry in plan.files:
             copied = self.destination / entry.name
             self.assertEqual(copied.read_bytes(), entry.content)
             self.assertEqual(copied.stat().st_mtime_ns, entry.mtime_ns)
         other_computer = self.root / "other-computer"
         self.assertEqual(transfer_saves(prepare_transfer(self.destination, other_computer),
-                                       confirmed=True), 3)
+                                       confirmed=True), 2)
         self.assertEqual((other_computer / "SaveSettings.es3").read_bytes(), SLOT_SETTINGS)
 
-    def test_overwrites_have_verified_backups_and_extra_slots_are_untouched(self):
+    def test_import_overwrites_have_verified_backups_and_extra_slots_are_untouched(self):
         self.destination.mkdir()
-        for name in ("SaveGame1.es3", "SaveSettings.es3", "SaveGame99.es3"):
+        for name in ("SaveGame10.es3", "SaveSettings.es3", "SaveGame99.es3"):
             (self.destination / name).write_bytes(SAVE + b"\n")
         plan = prepare_transfer(self.source, self.destination)
-        self.assertEqual(transfer_saves(plan, confirmed=True), 3)
-        for name in ("SaveGame1.es3", "SaveSettings.es3"):
+        self.assertEqual(transfer_saves(plan, confirmed=True), 2)
+        for name in ("SaveGame10.es3", "SaveSettings.es3"):
             backups = list_backups(self.destination / name)
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0][0].read_bytes(), SAVE + b"\n")
         self.assertEqual((self.destination / "SaveGame99.es3").read_bytes(), SAVE + b"\n")
+
+    def test_export_overwrite_creates_no_backups_and_ignores_stale_files(self):
+        self.destination.mkdir()
+        for name in ("SaveGame10.es3", "SaveSettings.es3", "SaveGame3.es3"):
+            (self.destination / name).write_bytes(SAVE + b"\n")
+        (self.destination / "SaveGame3.es3.old.bak").write_bytes(b"stale")
+        plan = prepare_transfer(self.source, self.destination, backup=False)
+        self.assertEqual(transfer_saves(plan, confirmed=True), 2)
+        self.assertEqual({p.name for p in self.destination.iterdir()},
+                         {"SaveGame10.es3", "SaveSettings.es3", "SaveGame3.es3",
+                          "SaveGame3.es3.old.bak"})
+        self.assertEqual((self.destination / "SaveGame10.es3").read_bytes(), SAVE + b" ")
+        self.assertEqual((self.destination / "SaveGame3.es3").read_bytes(), SAVE + b"\n")
+
+    def test_newest_slot_matches_load_newest_tie_break(self):
+        os.utime(self.source / "SaveGame10.es3", ns=(OLDER, OLDER))
+        plan = prepare_transfer(self.source, self.destination)
+        self.assertEqual([f.name for f in plan.files], ["SaveGame1.es3", "SaveSettings.es3"])
 
     def test_cancel_does_not_create_destination(self):
         plan = prepare_transfer(self.source, self.destination)
@@ -67,11 +89,11 @@ class SaveTransferTests(unittest.TestCase):
         for change_source in (True, False):
             with self.subTest(change_source=change_source):
                 plan = prepare_transfer(self.source, self.destination)
-                changed = ((self.source / "SaveGame1.es3") if change_source
-                           else (self.destination / "SaveGame2.es3"))
+                changed = ((self.source / "SaveGame10.es3") if change_source
+                           else (self.destination / "SaveGame10.es3"))
                 changed.parent.mkdir(exist_ok=True)
                 changed.write_bytes(SAVE + b"  ")
-                with self.assertRaisesRegex(OSError, "0 of 3.*Saves changed"):
+                with self.assertRaisesRegex(OSError, "0 of 2.*Saves changed"):
                     transfer_saves(plan, confirmed=True)
                 self.assertFalse((self.destination / "SaveSettings.es3").exists())
 
@@ -92,14 +114,14 @@ class SaveTransferTests(unittest.TestCase):
 
     def test_backup_failure_prevents_all_replacements(self):
         self.destination.mkdir()
-        path = self.destination / "SaveGame1.es3"
+        path = self.destination / "SaveGame10.es3"
         path.write_bytes(SAVE + b"\n")
         plan = prepare_transfer(self.source, self.destination)
         with patch("save_transfer.create_verified_backup", side_effect=OSError("disk full")):
-            with self.assertRaisesRegex(OSError, "0 of 3.*disk full"):
+            with self.assertRaisesRegex(OSError, "0 of 2.*disk full"):
                 transfer_saves(plan, confirmed=True)
         self.assertEqual(path.read_bytes(), SAVE + b"\n")
-        self.assertFalse((self.destination / "SaveGame10.es3").exists())
+        self.assertFalse((self.destination / "SaveSettings.es3").exists())
 
     def test_partial_failure_is_explicit_and_retains_backups_and_no_temps(self):
         self.destination.mkdir()
@@ -116,7 +138,7 @@ class SaveTransferTests(unittest.TestCase):
             replace_file(temporary, destination)
 
         with patch("save_transfer.replace_file", side_effect=fail_second):
-            with self.assertRaisesRegex(OSError, "1 of 3.*Do not load a partial save set"):
+            with self.assertRaisesRegex(OSError, "1 of 2.*Do not load a partial save set"):
                 transfer_saves(plan, confirmed=True)
         self.assertEqual(len(list_backups(self.destination / "SaveSettings.es3")), 1)
         self.assertEqual((self.destination / "SaveSettings.es3").read_bytes(), SAVE + b"\n")
@@ -125,7 +147,7 @@ class SaveTransferTests(unittest.TestCase):
     def test_game_starting_after_confirmation_prevents_write(self):
         plan = prepare_transfer(self.source, self.destination)
         self.closed.side_effect = OSError("Close Apocalypter")
-        with self.assertRaisesRegex(OSError, "0 of 3.*Close Apocalypter"):
+        with self.assertRaisesRegex(OSError, "0 of 2.*Close Apocalypter"):
             transfer_saves(plan, confirmed=True)
         self.assertFalse(self.destination.exists())
 

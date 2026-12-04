@@ -402,15 +402,17 @@ class EditorGUI(tk.Tk):
                     return
                 local = Path(selected)
             source, destination = (ONEDRIVE_SAVES, local) if importing else (local, ONEDRIVE_SAVES)
-            plan = prepare_transfer(source, destination)
+            plan = prepare_transfer(source, destination, backup=importing)
             overwritten = {entry.name.casefold() for entry in plan.existing}
             count = sum(entry.name.casefold() in overwritten for entry in plan.files)
             if not messagebox.askyesno(
                     "Confirm save import" if importing else "Confirm save export",
-                    f"Copy all {len(plan.files)} game save files, including settings?\n\n"
+                    f"Copy the newest save ({plan.files[0].name}) and SaveSettings.es3?\n\n"
                     f"From: {source}\nTo: {destination}\n\n"
-                    f"{count} existing files will be overwritten after verified backups, "
-                    "even if editor backups are disabled. Destination-only slots are kept.\n"
+                    f"{count} existing files will be overwritten"
+                    + (" after verified backups, even if editor backups are disabled. " if importing
+                       else " in OneDrive without creating backups there. ")
+                    + "Other files are not copied or deleted.\n"
                     "Keep the game closed on both computers. Wait for OneDrive to finish syncing.",
                     parent=self, default="no"):
                 return
@@ -425,7 +427,7 @@ class EditorGUI(tk.Tk):
             self.status_var.set(
                 f"{'Imported' if importing else 'Exported'} {transferred} save files to {destination}. "
                 + ("Use Browse or Load newest to open an imported slot. " if importing else "")
-                + "Wait for OneDrive sync; destination-only slots were kept.")
+                + "Wait for OneDrive sync; other files were not copied or deleted.")
         except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as exc:
             self.error("Save transfer failed", exc)
 

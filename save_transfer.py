@@ -1,4 +1,4 @@
-"""Transfer only the game's numbered ES3 slots and shared menu/settings file."""
+"""Transfer only the newest numbered ES3 slot and the shared menu/settings file."""
 
 from __future__ import annotations
 
@@ -54,9 +54,11 @@ class Transfer:
     destination: Path
     files: tuple[SaveFile, ...]
     existing: tuple[SaveFile, ...]
+    backup: bool = True
 
 
-def _snapshot(folder: Path, *, complete: bool) -> tuple[SaveFile, ...]:
+def _snapshot(folder: Path, *, complete: bool,
+              names: frozenset[str] | None = None) -> tuple[SaveFile, ...]:
     _safe_folder(folder)
     if not folder.exists():
         if complete:
@@ -64,7 +66,8 @@ def _snapshot(folder: Path, *, complete: bool) -> tuple[SaveFile, ...]:
         return ()
     files = []
     for path in sorted(folder.iterdir()):
-        if not SAVE_NAME.fullmatch(path.name):
+        if not SAVE_NAME.fullmatch(path.name) or (
+                names is not None and path.name.casefold() not in names):
             continue
         identity = fingerprint(path)
         if identity is None:
@@ -79,13 +82,29 @@ def _snapshot(folder: Path, *, complete: bool) -> tuple[SaveFile, ...]:
     return tuple(files)
 
 
-def prepare_transfer(source: Path, destination: Path) -> Transfer:
+def _latest_set(folder: Path) -> tuple[SaveFile, ...]:
+    """Return the newest slot (as Load newest picks it) followed by SaveSettings.es3."""
+    files = _snapshot(folder, complete=True)
+    slots = sorted((f for f in files if f.name.casefold() != "savesettings.es3"),
+                   key=lambda f: f.name)
+    slots.sort(key=lambda f: f.mtime_ns, reverse=True)
+    return (slots[0], *(f for f in files if f.name.casefold() == "savesettings.es3"))
+
+
+def _names(files: tuple[SaveFile, ...]) -> frozenset[str]:
+    return frozenset(f.name.casefold() for f in files)
+
+
+def prepare_transfer(source: Path, destination: Path, *, backup: bool = True) -> Transfer:
+    """Plan copying the newest slot and settings. Exports pass backup=False so no
+    backup files are written to the shared OneDrive folder."""
     require_game_closed()
     source, destination = source.absolute(), destination.absolute()
     if source == destination or source in destination.parents or destination in source.parents:
         raise ValueError("Source and destination save folders must be separate.")
-    return Transfer(source, destination, _snapshot(source, complete=True),
-                    _snapshot(destination, complete=False))
+    files = _latest_set(source)
+    return Transfer(source, destination, files,
+                    _snapshot(destination, complete=False, names=_names(files)), backup)
 
 
 def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
@@ -97,8 +116,9 @@ def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
     try:
         with policy_lock(plan.destination / ".apocalypter-transfer"), ExitStack() as protection:
             require_game_closed()
-            if (_snapshot(plan.source, complete=True) != plan.files
-                    or _snapshot(plan.destination, complete=False) != plan.existing):
+            if (_latest_set(plan.source) != plan.files
+                    or _snapshot(plan.destination, complete=False,
+                                 names=_names(plan.files)) != plan.existing):
                 raise OSError("Saves changed after confirmation. Review a new transfer before retrying.")
             for entry in plan.files:
                 protection.enter_context(hold_unchanged(plan.source / entry.name, entry.identity))
@@ -106,7 +126,7 @@ def transfer_saves(plan: Transfer, *, confirmed: bool) -> int:
             existing = {entry.name.casefold(): entry for entry in plan.existing}
             for entry in plan.files:
                 previous = existing.get(entry.name.casefold())
-                if previous is not None:
+                if previous is not None and plan.backup:
                     path = plan.destination / previous.name
                     with hold_unchanged(path, previous.identity):
                         backup = create_verified_backup(path, previous.content)

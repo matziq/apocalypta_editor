@@ -23,30 +23,36 @@ security policy; if your policy still blocks it, use `run.bat`.
 
 ## OneDrive save transfer
 
-**Export Saves to OneDrive** copies the complete save set from the opened save's folder
+**Export Saves to OneDrive** copies the newest save from the opened save's folder
 (or this computer's discovered LocalLow save folder) to
 `D:\OneDrive\Documents\My Games\Apocalypta`. **Import Saves from OneDrive** copies
-that set back to the local folder on the other computer. If no local folder exists,
-choose the intended game save folder. You can import before opening a save.
+the newest save in that folder back to the local folder on the other computer. If no
+local folder exists, choose the intended game save folder. You can import before
+opening a save.
 
-The set is every `SaveGameN.es3` slot plus `SaveSettings.es3`, which contains shared
-settings and Load-menu dates. Both kinds must be present. The flat game-relative
-layout, file bytes, and modification times are preserved; backups, exported copies,
-logs, and editor files are excluded. This set is supported by repository save
-discovery and the existing slot timestamp implementation; cross-computer loading
-in the game has not been verified.
+Each transfer copies exactly two files: the newest numbered `SaveGameN.es3` slot
+(chosen like **Load newest**: latest modification time, then name order) and
+`SaveSettings.es3`, which contains shared settings and Load-menu dates and is
+required alongside the slot. Both must be present. File names, bytes, and
+modification times are preserved. Older slots, backups (`.bak`), exported copies,
+logs, and editor files are never copied.
 
 Close the game on **both** computers, save or reset drafts, and finish OneDrive sync
 before importing. Transfers detect a locally running Apocalypter and fail closed
-if process inspection fails. Each operation confirms the source, destination, and
-overwrite count. Every overwritten file gets a verified timestamped sibling backup,
-even with the editor backup limit set to zero; transfer never prunes these backups.
-Destination-only slots are **not deleted** and may remain the newest local slot.
-After import, use Browse or Load newest to open a slot explicitly.
+if process inspection fails. Each operation confirms the slot, source, destination,
+and overwrite count. **Export** writes no backup files to OneDrive; overwritten
+OneDrive copies are replaced atomically after a change check (your local saves are
+the originals). **Import** gives every overwritten local file a verified timestamped
+sibling backup, even with the editor backup limit set to zero; transfer never prunes
+these backups. Transfers never delete files: other slots in either folder, and any
+files left in OneDrive by earlier v2.0.5/v2.0.6 full-set exports (including backups),
+stay until you remove them yourself. They are ignored unless an older-export slot is
+still the newest one there. Destination-only local slots may remain the newest local
+slot. After import, use Browse or Load newest to open a slot explicitly.
 
-All files are validated and staged and all replacement backups are verified before
-replacement starts. Each individual replacement is atomic, but the complete set is
-not a filesystem transaction. A failure reports the replaced/copied count and backup
+Both files are validated and staged, and import backups are verified, before
+replacement starts. Each individual replacement is atomic, but the pair is not a
+filesystem transaction. A failure reports the replaced/copied count and backup
 paths; do not load a partial set until you retry successfully or restore the backups.
 OneDrive synchronization is external and is not guaranteed by a successful local copy.
 
