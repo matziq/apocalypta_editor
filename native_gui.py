@@ -16,6 +16,7 @@ import preferences
 from editor_model import EditorModel
 from editor_storage import EditorStorage
 from es3_document import serialize_document
+import mod_manager
 from es3_parser import at
 from native_theme import THEME_LABELS, apply as apply_theme
 from save_transfer import ONEDRIVE_SAVES, prepare_transfer, transfer_saves
@@ -190,7 +191,7 @@ class EditorGUI(tk.Tk):
         nav = ttk.Frame(shell)
         nav.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         ttk.Label(nav, text="Choose a task:").pack(side="left", padx=(0, 8))
-        for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings"):
+        for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings", "Mod Manager"):
             ttk.Button(nav, text=task, command=lambda name=task: self.show_task(name)).pack(side="left", padx=2)
         controls = ttk.Frame(shell)
         controls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
@@ -576,8 +577,12 @@ class EditorGUI(tk.Tk):
             "Saved Items": "Select an existing item to inspect editable fields and known location evidence.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
             "Settings": "Edit verified game settings. Game-slot copies and settings files are not synchronized.",
+            "Mod Manager": "Install BepInEx mods from zip files, verify installed files and remove mods with backup restore.",
         }
         ttk.Label(frame, text=notes[task], style="TaskMuted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 6))
+        if task == "Mod Manager":
+            self._mods_view(frame)
+            return
         if not self.model:
             ttk.Label(frame, text="Open a save file to inspect its supported values.", style="Task.TLabel").grid(row=2, column=0, sticky="nw", pady=24)
             return
@@ -668,9 +673,156 @@ class EditorGUI(tk.Tk):
         self._refresh_tree()
         search.bind("<KeyRelease>", lambda _event: self._refresh_tree())
 
+    def _mods_view(self, frame):
+        if getattr(self, "mod_game_dir", None) is None:
+            self.mod_game_dir = mod_manager.find_game_dir()
+        content = ttk.Frame(frame)
+        content.grid(row=2, column=0, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(2, weight=1)
+        folder_var = tk.StringVar()
+        loader_var = tk.StringVar()
+        toolbar = ttk.Frame(content)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(toolbar, text="Game folder:").pack(side="left")
+        ttk.Label(toolbar, textvariable=folder_var).pack(side="left", padx=5)
+        actions = ttk.Frame(content)
+        actions.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        tree = ttk.Treeview(content, columns=("version", "status", "files", "installed"),
+                            show="tree headings", selectmode="browse")
+        self.mod_tree = tree
+        for column, title, minimum, width in (("#0", "Mod", 160, 280), ("version", "Version", 70, 90),
+                                              ("status", "Status", 90, 120), ("files", "Files", 50, 60),
+                                              ("installed", "Installed", 120, 160)):
+            tree.heading(column, text=title)
+            tree.column(column, minwidth=minimum, width=width, stretch=column in ("#0", "installed"))
+        self._register_tree(tree, (("#0", 160, 280), ("version", 70, 90), ("status", 90, 120),
+                                   ("files", 50, 60), ("installed", 120, 160)))
+        tree.grid(row=2, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(content, orient="vertical", command=tree.yview)
+        scroll.grid(row=2, column=1, sticky="ns")
+        tree.configure(yscrollcommand=scroll.set)
+        details = ttk.Label(content, style="Task.TLabel", justify="left", anchor="w")
+        details.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(content, textvariable=loader_var, style="TaskMuted.TLabel").grid(
+            row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        rows = {}
+
+        def refresh():
+            tree.delete(*tree.get_children())
+            rows.clear()
+            details.configure(text="")
+            game = self.mod_game_dir
+            folder_var.set(str(game) if game else "Not found - choose the Apocalypter install folder.")
+            if not game:
+                loader_var.set("")
+                return
+            try:
+                entries = mod_manager.status(game)
+            except (OSError, ValueError) as exc:
+                loader_var.set(f"Could not read mod tracking: {exc}")
+                return
+            for entry in entries:
+                item = tree.insert("", "end", text=entry["name"], values=(
+                    entry["version"], entry["status"], entry["files"], entry["installed"].replace("T", " ")))
+                rows[item] = entry
+            loader = (Path(game) / mod_manager.LOADER_MARKER).is_file()
+            first_run = (Path(game) / "BepInEx" / "LogOutput.log").is_file()
+            loader_var.set("BepInEx loader not installed - install the BepInEx zip first." if not loader else
+                           "BepInEx installed. Start the game once to let it generate its config and log."
+                           if not first_run else "BepInEx installed and has run at least once.")
+            self.status_var.set(f"{sum(entry['tracked'] for entry in entries)} tracked mod(s) in {game}.")
+
+        def selected(_event=None):
+            entry = rows.get(tree.focus())
+            if not entry:
+                details.configure(text="")
+                return
+            lines = [f"Archive: {entry['archive']}" if entry["archive"] else "Not installed by this editor."]
+            lines += [f"Missing: {path}" for path in entry["missing"][:3]]
+            lines += [f"Changed: {path}" for path in entry["changed"][:3]]
+            lines += [f"Backup of replaced file: {path}" for path in entry["backups"][:3]]
+            details.configure(text="\n".join(lines))
+
+        def choose_folder():
+            selected_dir = filedialog.askdirectory(parent=self, title="Choose the Apocalypter install folder")
+            if not selected_dir:
+                return
+            if not (Path(selected_dir) / mod_manager.GAME_EXE).is_file():
+                self.error("Mod Manager", f"{mod_manager.GAME_EXE} was not found in {selected_dir}.")
+                return
+            self.mod_game_dir = Path(selected_dir)
+            refresh()
+
+        def install_zip(paths=None):
+            game = self.mod_game_dir
+            if not game:
+                self.error("Mod Manager", "Choose the Apocalypter install folder first.")
+                return
+            paths = paths or filedialog.askopenfilenames(parent=self, title="Choose mod zip files",
+                                                         filetypes=(("Zip archives", "*.zip"),))
+            def loader_first(path):
+                try:
+                    return not mod_manager.describe_archive(Path(path))["loader"]
+                except ValueError:
+                    return True
+            ordered = sorted(paths, key=loader_first)
+            installed = []
+            for path in ordered:
+                try:
+                    plan = mod_manager.plan_install(game, Path(path))
+                    notes = []
+                    if plan["backups"]:
+                        notes.append("These existing files will be backed up and replaced:\n  "
+                                     + "\n  ".join(plan["backups"]))
+                    if plan["replaces"]:
+                        notes.append("An installed copy of this mod will be replaced.")
+                    if plan["skipped"]:
+                        notes.append("Not copied (root documentation): " + ", ".join(plan["skipped"]))
+                    if plan["needs_loader"] and not installed:
+                        notes.append("BepInEx is not installed yet, so this mod will not load until it is.")
+                    if notes and not messagebox.askyesno(
+                            "Install mod", f'Install {plan["name"]} {plan["version"]}?\n\n' + "\n\n".join(notes),
+                            parent=self):
+                        continue
+                    mod_manager.install(game, Path(path))
+                    installed.append(plan["name"])
+                except (OSError, ValueError) as exc:
+                    self.error("Mod install failed", f"{Path(path).name}: {exc}")
+            refresh()
+            if installed:
+                self.status_var.set("Installed: " + ", ".join(installed))
+
+        def remove():
+            entry = rows.get(tree.focus())
+            if not entry or not entry["tracked"]:
+                self.error("Mod Manager", "Select a mod installed by this editor to remove it.")
+                return
+            if not messagebox.askyesno("Remove mod", f'Remove {entry["name"]}? Files it replaced are restored '
+                                       "from backup; files changed since install are left in place.", parent=self):
+                return
+            try:
+                problems = mod_manager.uninstall(self.mod_game_dir, entry["key"])
+            except (OSError, ValueError) as exc:
+                self.error("Mod removal failed", exc)
+                return
+            refresh()
+            if problems:
+                messagebox.showwarning("Mod removed with warnings", "\n".join(problems), parent=self)
+            self.status_var.set(f'Removed {entry["name"]}.')
+
+        self.mod_install = install_zip
+        self.mod_refresh = refresh
+        ttk.Button(toolbar, text="Change...", command=choose_folder).pack(side="left", padx=5)
+        ttk.Button(actions, text="Install mod zip...", style="Select.TButton", command=install_zip).pack(side="left")
+        ttk.Button(actions, text="Remove selected", command=remove).pack(side="left", padx=5)
+        ttk.Button(actions, text="Verify / Refresh", command=refresh).pack(side="left", padx=5)
+        tree.bind("<<TreeviewSelect>>", selected)
+        refresh()
+
     def _apply_task_theme(self):
         weight = {"Player & Supplies": 0.02, "Vehicles": 0.06, "Saved Items": 0.10,
-                  "Item Map": 0.14, "Settings": 0.04}[self.active_task]
+                  "Item Map": 0.14, "Settings": 0.04, "Mod Manager": 0.08}[self.active_task]
         base, accent = self.colors.get("surface", "#f7f3e5"), self.colors.get("accent", "#883b22")
         tint = "#" + "".join(f"{round(int(base[i:i+2], 16) * (1-weight) + int(accent[i:i+2], 16) * weight):02x}"
                               for i in (1, 3, 5))
@@ -1344,7 +1496,7 @@ def main():
                     raise ValueError("The smoke-test window did not start maximized.")
                 source = app.storage.open(path)
                 app.model = EditorModel(source.content)
-                for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings"):
+                for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings", "Mod Manager"):
                     app.show_task(task)
                     app.update()
                 app.after(100, app.destroy)
