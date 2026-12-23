@@ -34,7 +34,10 @@ def map_item_kind(name: str, tag: str = "") -> str:
     for kind, keywords in (
         ("ammo", {"ammo", "ammunition", "arrow", "batteries"}),
         ("medical", {"bandage", "aid", "medical", "pills"}),
-        ("part", {"engine", "radiator", "wheel", "exhaust", "armor"}),
+        ("part", {"engine", "radiator", "wheel", "exhaust", "armor", "bumper", "door", "hood",
+                  "trunk", "turbo", "supercharger", "gauge", "gearlever", "steeringwheel", "seat",
+                  "spikes", "windshield", "headlight", "firewall", "divider", "roofrack",
+                  "suspension"}),
         ("liquid", {"water", "gasoline", "diesel", "oil", "liquid"}),
         ("food", {"food", "dogfood", "meat", "cooked", "lizard", "rat", "scorpion"}),
         ("weapon", {"weapon", "gun", "rifle", "pistol", "shotgun", "akms", "blastlance"}),

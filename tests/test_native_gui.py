@@ -97,6 +97,11 @@ class NativeGuiTests(unittest.TestCase):
         for name, kind in zip(names, kinds):
             self.assertEqual(map_item_kind(name), kind)
         self.assertEqual(map_item_kind("3L I5 87HP 172Nm Diesel"), "part")
+        # Car parts added in the HotRod Pack update (build 27533858) use the part icon.
+        for name in ("grimrod_door_L(Clone)3", "cutthroat_hood", "turbo_triplethreat",
+                     "supercharger_8", "gauge_fuel_level", "duke_seat_rear", "bumper_16"):
+            self.assertEqual(map_item_kind(name), "part", name)
+        self.assertEqual(map_item_kind("bedroll"), "other")
         self.assertEqual(map_item_kind("unknown", "Weapon"), "weapon")
         with tempfile.TemporaryDirectory() as directory:
             data = json.loads(synthetic_save())
