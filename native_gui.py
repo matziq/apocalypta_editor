@@ -27,6 +27,19 @@ def game_save_folder() -> Path:
     return Path(profile) / "AppData" / "LocalLow" / "SawyerK Games" / "Apocalypter"
 
 
+# Vanilla slots plus the Wild Wasteland mod's world saves (same names its loader accepts).
+SAVE_SLOT = re.compile(r"(SaveGame[0-9]+|WW_(?:live|save|auto)-[0-9a-f]{32})\.es3", re.IGNORECASE)
+
+
+def newest_save_slot(folder: Path) -> Path | None:
+    slots = [path for path in folder.iterdir() if SAVE_SLOT.fullmatch(path.name) and path.is_file()]
+    if not slots:
+        return None
+    slots.sort(key=lambda path: path.name)
+    slots.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    return slots[0]
+
+
 def map_item_kind(name: str, tag: str = "") -> str:
     words = set(re.findall(r"[a-z0-9]+", (name + " " + tag).casefold()))
     if re.search(r"\d+\s*hp\b", name.casefold()):
@@ -440,14 +453,11 @@ class EditorGUI(tk.Tk):
         if not folder.is_dir():
             self.status_var.set("No Apocalypter save folder found. Choose a file manually.")
             return
-        slots = [path for path in folder.glob("SaveGame*.es3")
-                 if path.stem.removeprefix("SaveGame").isdigit() and path.is_file()]
-        if not slots:
-            self.status_var.set("No SaveGameN.es3 slots found. Choose a file manually.")
+        newest = newest_save_slot(folder)
+        if newest is None:
+            self.status_var.set("No SaveGameN.es3 or Wild Wasteland saves found. Choose a file manually.")
             return
-        slots.sort(key=lambda path: path.name)
-        slots.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
-        self.open_path(slots[0])
+        self.open_path(newest)
 
     def open_path(self, path):
         if not self._can_discard():

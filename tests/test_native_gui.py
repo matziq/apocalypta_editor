@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import ttk
 from unittest.mock import patch
 
-from native_gui import EditorGUI, main, map_item_kind, map_player_relation
+from native_gui import EditorGUI, main, map_item_kind, map_player_relation, newest_save_slot
 from native_theme import PALETTES, THEME_LABELS
 from test_es3_items import fixture
 from test_es3_scalars import GAME
@@ -18,6 +18,24 @@ from test_es3_vehicles import synthetic_vehicle_save
 from test_es3_world import synthetic_save
 from test_native_storage import SLOT_SETTINGS
 from windows_file_safety import replace_file
+
+
+class NewestSaveSlotTests(unittest.TestCase):
+    def test_includes_wild_wasteland_saves_and_ignores_sidecars_backups_and_probes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            world = "WW_save-" + "9d041a1862c245dd998de1ed9bd44d49"
+            names = ["SaveGame1.es3", world + ".es3", "SaveSettings.es3", "WW_save-path-probe.es3",
+                     world + ".es3.wwsave", world + ".es3.20261229T1Z.abc.original.bak",
+                     "ww-location-history.es3"]
+            for stamp, name in enumerate(names, start=1):
+                (root / name).write_text("{}", encoding="utf-8")
+                os.utime(root / name, ns=(stamp * 10**9, stamp * 10**9))
+            self.assertEqual(newest_save_slot(root).name, world + ".es3")
+            (root / (world + ".es3")).unlink()
+            self.assertEqual(newest_save_slot(root).name, "SaveGame1.es3")
+            (root / "SaveGame1.es3").unlink()
+            self.assertIsNone(newest_save_slot(root))
 
 
 class NativeGuiTests(unittest.TestCase):
