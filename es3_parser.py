@@ -7,7 +7,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-MAX_BYTES = 20 * 1024 * 1024
+# Modded worlds (extra vehicles, patrols, thumbnails) have produced 16.7 MB saves with
+# about 856,000 values; keep generous headroom while still bounding hostile input.
+MAX_BYTES = 64 * 1024 * 1024
+MAX_SIZE_TEXT = f"{MAX_BYTES // (1024 * 1024)} MiB"
+MAX_DEPTH = 150
+MAX_NODES = 4_000_000
 _TOKEN = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null", re.ASCII)
 
 
@@ -44,7 +49,7 @@ def parse(text: str) -> Node:
     if not isinstance(text, str) or not text.strip():
         raise ParseError("The save is empty.")
     if len(text.encode("utf-8", errors="surrogatepass")) > MAX_BYTES:
-        raise ParseError("Save exceeds the 20 MiB limit.")
+        raise ParseError(f"Save exceeds the {MAX_SIZE_TEXT} limit.")
     pos = 1 if text.startswith("\ufeff") else 0
     count = 0
 
@@ -59,8 +64,10 @@ def parse(text: str) -> Node:
     def value(depth: int) -> Node:
         nonlocal pos, count
         count += 1
-        if depth > 150 or count > 500000:
-            fail("Save structure is too complex")
+        if depth > MAX_DEPTH:
+            fail(f"Save nesting exceeds the editor limit of {MAX_DEPTH} levels")
+        if count > MAX_NODES:
+            fail(f"Save has more than the editor limit of {MAX_NODES:,} values")
         space()
         start = pos
         ch = text[pos:pos + 1]

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from es3_document import inspect_document, serialize_document
-from es3_parser import MAX_BYTES, at, decode_save_text, parse
+from es3_parser import MAX_BYTES, MAX_SIZE_TEXT, at, decode_save_text, parse
 from storage_primitives import create_verified_backup, digest, list_backups, read_bounded
 from windows_file_safety import delete_unchanged, fingerprint, hold_unchanged, replace_file
 
@@ -136,8 +136,8 @@ def save_source(source: Source, changes: dict, *, confirmed: bool, autosave: boo
     if digest(original) != source.hash:
         raise OSError("The original changed outside the editor. Nothing was written.")
     edited = serialize_document(original.decode("utf-8"), changes).encode("utf-8")
-    if len(edited) > 20 * 1024 * 1024:
-        raise ValueError("Edited save exceeds the 20 MiB limit.")
+    if len(edited) > MAX_BYTES:
+        raise ValueError(f"Edited save exceeds the {MAX_SIZE_TEXT} limit.")
     valid = _verified(source.load_backup, source.load_length, source.load_hash)
     if autosave and limit and not valid:
         raise OSError("Autosave stopped: the verified recovery point is missing or changed.")
@@ -182,7 +182,7 @@ def update_slot_timestamp(slot: Path, backup_limit: int, *, prune: bool = True) 
         return ""
     edited = (text[:value.start] + token + text[value.end:]).encode("utf-8")
     if len(edited) > MAX_BYTES:
-        raise ValueError("Edited SaveSettings.es3 exceeds the 20 MiB limit.")
+        raise ValueError(f"Edited SaveSettings.es3 exceeds the {MAX_SIZE_TEXT} limit.")
     backup = _recovery_point(path, content) if limit else None
     expected_hash = digest(content)
     source = Source(path, content, expected_hash, limit, backup,

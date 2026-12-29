@@ -28,9 +28,9 @@ class StoragePrimitiveTests(unittest.TestCase):
         source = self.root / "SaveGame1.es3"
         with source.open("wb") as stream:
             stream.truncate(MAX_BYTES + 1)
-        with self.assertRaisesRegex(ValueError, "20 MiB"):
+        with self.assertRaisesRegex(ValueError, "64 MiB"):
             read_bounded(source)
-        with self.assertRaisesRegex(ValueError, "20 MiB"):
+        with self.assertRaisesRegex(ValueError, "64 MiB"):
             create_verified_backup(source, b"x" * (MAX_BYTES + 1))
         self.assertEqual(list(self.root.iterdir()), [source])
 

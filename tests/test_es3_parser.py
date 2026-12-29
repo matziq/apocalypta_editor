@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from es3_parser import ParseError, at, parse
+from es3_parser import MAX_BYTES, ParseError, at, parse
 from oracle_support import javascript_result
 
 
@@ -26,12 +27,18 @@ class ParserTests(unittest.TestCase):
                 parse(source)
 
     def test_rejects_deep_structures(self):
-        with self.assertRaisesRegex(ParseError, "complex"):
+        with self.assertRaisesRegex(ParseError, "nesting exceeds"):
             parse('{"x":' + "[" * 152 + "0" + "]" * 152 + "}")
 
+    def test_accepts_modded_value_counts_and_still_bounds_them(self):
+        source = '{"items":[' + ",".join(["0"] * 900_000) + "]}"
+        self.assertEqual(len(at(parse(source), "items").items), 900_000)
+        with patch("es3_parser.MAX_NODES", 1_000), self.assertRaisesRegex(ParseError, "1,000 values"):
+            parse(source)
+
     def test_rejects_too_large_input(self):
-        with self.assertRaisesRegex(ParseError, "20 MiB"):
-            parse(" " * (20 * 1024 * 1024) + "{}")
+        with self.assertRaisesRegex(ParseError, "64 MiB"):
+            parse(" " * MAX_BYTES + "{}")
 
     def test_synthetic_trees_match_existing_javascript_parser(self):
         examples = [

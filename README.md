@@ -259,7 +259,7 @@ PlayMaker data uses a nonstandard inline value, for example:
 
 **Do not run the game save through a standard JSON parser and serializer.** The parser understands both formats and records exact scalar source spans. Serialization replaces only edited numeric or boolean tokens, preserving unknown content, 64-bit reference literals, ordering, whitespace, line endings, escapes, and a UTF-8 BOM. A no-change roundtrip returns identical text; original-copy export uses the exact baseline bytes.
 
-Only UTF-8 text up to 20 MiB is accepted. Invalid UTF-8, encrypted/binary data, duplicate keys, malformed syntax, excessive nesting, unknown files, and incompatible recognized field types are rejected explicitly. Opening applies the saved recovery/retention policy without modifying the source. Only confirmed manual Save or explicitly enabled autosave replaces the source.
+Only UTF-8 text up to 64 MiB, with at most 4,000,000 values nested at most 150 levels deep, is accepted. Heavily modded worlds have produced 16.7 MB saves with about 856,000 values. Invalid UTF-8, encrypted/binary data, duplicate keys, malformed syntax, excessive nesting, unknown files, and incompatible recognized field types are rejected explicitly. Opening applies the saved recovery/retention policy without modifying the source. Only confirmed manual Save or explicitly enabled autosave replaces the source.
 
 ## Troubleshooting
 

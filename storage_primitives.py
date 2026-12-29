@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from es3_parser import MAX_BYTES
+from es3_parser import MAX_BYTES, MAX_SIZE_TEXT
 from windows_file_safety import fingerprint
 
 
@@ -17,7 +17,7 @@ def read_bounded(path: Path) -> bytes:
     with path.open("rb") as stream:
         result = stream.read(MAX_BYTES + 1)
     if len(result) > MAX_BYTES:
-        raise ValueError("Save exceeds the 20 MiB limit.")
+        raise ValueError(f"Save exceeds the {MAX_SIZE_TEXT} limit.")
     return result
 
 
@@ -27,7 +27,7 @@ def digest(content: bytes) -> str:
 
 def create_verified_backup(path: Path, content: bytes) -> Path:
     if len(content) > MAX_BYTES:
-        raise ValueError("Save exceeds the 20 MiB limit.")
+        raise ValueError(f"Save exceeds the {MAX_SIZE_TEXT} limit.")
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond // 1000:03d}Z"
     backup = path.with_name(f"{path.name}.{stamp}.{uuid.uuid4().hex}.original.bak")
