@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from es3_move import MOVE_PREFIX, apply_moves
 from es3_items import Item, _number, _value, inspect_items
 from es3_parser import at, parse
 from es3_scalars import Scalar, WRAPPER, inspect_scalars, serialize_fields
@@ -85,7 +86,11 @@ def inspect_document(text: str) -> Document:
 
 
 def serialize_document(text: str, changes: dict) -> str:
+    moves = {key.removeprefix(MOVE_PREFIX): value for key, value in changes.items()
+             if key.startswith(MOVE_PREFIX)}
+    scalars = {key: value for key, value in changes.items() if not key.startswith(MOVE_PREFIX)}
+    text = apply_moves(text, moves)
     document = inspect_document(text)
-    result = serialize_fields(text, changes, document.fields)
+    result = serialize_fields(text, scalars, document.fields)
     inspect_document(result)
     return result

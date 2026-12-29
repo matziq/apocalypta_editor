@@ -18,17 +18,64 @@ class EditorModel:
         self.fields = describe_fields(self.document)
         self.by_id = {field["id"]: field for field in self.fields}
         self.scalars = {field.id: field for field in self.document.fields}
-        self.drafts: dict[str, str | bool] = {}
+        self.drafts: dict[str, str | bool | tuple] = {}
+        self._planner = None
 
     def stage(self, identifier: str, value: str | bool) -> None:
-        if identifier not in self.by_id:
+        if identifier not in self.by_id or self.by_id[identifier]["type"] == "move":
             raise ValueError(f"Editing {identifier} is not supported.")
         if not isinstance(value, (str, bool)):
             raise ValueError("A draft must be text or a boolean.")
         self.drafts[identifier] = value
 
+    @property
+    def move_planner(self):
+        if self._planner is None:
+            from es3_move import MovePlanner
+            from es3_parser import parse
+            self._planner = MovePlanner(parse(self.content.decode("utf-8")), None)
+        return self._planner
+
+    def _planner_object(self, item):
+        items = self.move_planner.world.items
+        index = item.object.index
+        obj = items[index] if 0 <= index < len(items) else None
+        if obj is None or obj.ref != item.object.ref or obj.name != item.object.name:
+            return None
+        return obj
+
+    def move_reason(self, item) -> str | None:
+        obj = self._planner_object(item)
+        return "This item is not a saved world item." if obj is None else self.move_planner.reason(obj)
+
+    def staged_move(self, item):
+        from es3_move import MOVE_PREFIX
+        return self.drafts.get(MOVE_PREFIX + str(item.object.ref))
+
+    def stage_move(self, item) -> tuple[float, float, float]:
+        """Stage moving an existing loose item next to the player; never creates an object."""
+        from es3_move import MOVE_PREFIX
+        reason = self.move_reason(item)
+        if reason:
+            raise ValueError(reason)
+        identifier = MOVE_PREFIX + item.object.ref
+        if identifier in self.drafts:
+            return self.drafts[identifier]
+        slot = sum(key.startswith(MOVE_PREFIX) for key in self.drafts)
+        target = self.move_planner.target(slot)
+        current = self.document.world.position(item.object.transform)
+        self.by_id[identifier] = {
+            "id": identifier, "type": "move", "label": f"Move {item.object.name} near player",
+            "value": tuple(current[axis] for axis in ("x", "y", "z")),
+            "help": "Moves this existing item next to the saved player when the save is written.",
+        }
+        self.drafts[identifier] = target
+        return target
+
     def read(self, field: Mapping) -> dict:
         identifier = field["id"]
+        if field["type"] == "move":
+            return {"invalid": False, "value": self.drafts.get(identifier, field["value"])}
         if identifier not in self.drafts:
             return {"invalid": False, "value": field["value"]}
         value = self.drafts[identifier]

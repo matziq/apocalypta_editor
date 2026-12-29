@@ -954,6 +954,17 @@ class EditorGUI(tk.Tk):
                           wraplength=320).pack(anchor="w", pady=3)
             if not item.fields and not item.readonly and not item.warnings:
                 ttk.Label(self.detail, text="No verified editable values.", wraplength=320).pack(anchor="w")
+            reason = self.model.move_reason(item)
+            staged = self.model.staged_move(item)
+            move = ttk.Button(self.detail, text="Move near player",
+                              command=lambda: self._move_near_player(item, reopen="Saved Items"))
+            move.pack(anchor="w", pady=(8, 2))
+            if reason or staged:
+                move.state(["disabled"])
+            ttk.Label(self.detail, wraplength=320, text=(
+                "Move near player is staged; save to apply." if staged
+                else f"Move near player unavailable: {reason}" if reason
+                else "Moves this existing loose item next to the saved player. Nothing is created.")).pack(anchor="w")
         elif kind == "vehicle":
             vehicle = next(vehicle for vehicle in self.model.document.vehicles if vehicle.id == identifier)
             ttk.Label(self.detail, text=vehicle.name, font="TkHeadingFont", wraplength=320).pack(anchor="w")
@@ -996,6 +1007,21 @@ class EditorGUI(tk.Tk):
                     self.schedule_autosave()
             widget.bind("<FocusOut>", commit)
             widget.bind("<Return>", commit)
+
+    def _move_near_player(self, item, *, reopen):
+        try:
+            target = self.model.stage_move(item)
+        except ValueError as exc:
+            self.error("Move not staged", exc)
+            return
+        self.status_var.set(
+            f"Staged moving {item.object.name} to X {target[0]:.2f}, Z {target[2]:.2f} near the player. "
+            "Save to apply; close the game first.")
+        self.schedule_autosave()
+        if reopen == "Saved Items":
+            self._selected()
+        else:
+            self.show_task(reopen)
 
     def _maximize(self):
         try:
@@ -1123,7 +1149,12 @@ class EditorGUI(tk.Tk):
     def _map_view(self, parent):
         objects = self.model.document.items
         world = self.model.document.world
-        positioned = [(item, world.position(item.object.transform)) for item in objects]
+        def staged_point(item):
+            target = self.model.staged_move(item)
+            return (dict(zip(("x", "y", "z"), target)) if target is not None
+                    else world.position(item.object.transform))
+
+        positioned = [(item, staged_point(item)) for item in objects]
         resolved = [(item, point) for item, point in positioned if point is not None]
         player = world.position(world.player_transform)
         summary = (f"{len(resolved)} items resolved; {len(objects) - len(resolved)} unresolved. "
@@ -1285,6 +1316,7 @@ class EditorGUI(tk.Tk):
                 selected_index["value"] = None
                 selected.set("Select a plotted point or list entry to inspect it.")
                 show_button.state(["disabled"])
+                move_button.state(["disabled"])
             draw()
 
         def sort_rows(column):
@@ -1322,10 +1354,30 @@ class EditorGUI(tk.Tk):
                                  command=show_item, state="disabled")
         show_button.grid(row=5, column=0, sticky="w", pady=(6, 0))
 
+        def move_selected():
+            index = selected_index["value"]
+            if index is not None and index != "player":
+                self._move_near_player(positioned[index][0], reopen="Item Map")
+
+        move_button = ttk.Button(parent, text="Move near player", command=move_selected, state="disabled")
+        move_button.grid(row=6, column=0, sticky="w", pady=(6, 0))
+        ToolTip(move_button, "Stage moving this existing loose item next to the saved player. "
+                "Nothing is created or duplicated; the save changes only when you save.")
+
         def select_item(index):
             selected_index["value"] = index
-            selected.set(labels[str(index)])
+            text = labels[str(index)]
             show_button.state(["disabled"] if index == "player" else ["!disabled"])
+            if index == "player":
+                move_button.state(["disabled"])
+            else:
+                item = positioned[index][0]
+                reason = self.model.move_reason(item)
+                staged = self.model.staged_move(item)
+                move_button.state(["disabled"] if reason or staged else ["!disabled"])
+                text += ("\nMove near player is staged; save to apply." if staged
+                         else f"\nMove near player unavailable: {reason}" if reason else "")
+            selected.set(text)
             draw()
 
         def select_from_list(_event=None):
