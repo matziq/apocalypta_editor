@@ -31,6 +31,21 @@ class NativeStorageTests(unittest.TestCase):
         path.write_bytes(SAVE + b" " * (index + 1))
         return path
 
+    def test_zero_filled_save_reports_missing_data_without_touching_backups(self):
+        content = bytes(len(SAVE))
+        self.path.write_bytes(content)
+        backup = self.historical_backup(1)
+        with self.assertRaisesRegex(ValueError, r"SaveGame1\.es3 contains only zero bytes.*verified backup"):
+            open_source(self.path, 0)
+        self.assertEqual(self.path.read_bytes(), content)
+        self.assertEqual([entry[0] for entry in list_backups(self.path)], [backup])
+
+    def test_non_utf8_save_is_distinguished_from_zero_filled_data(self):
+        self.path.write_bytes(b"\x1f\x8b\x08\x00")
+        with self.assertRaisesRegex(ValueError, r"SaveGame1\.es3 is not a UTF-8 text save"):
+            open_source(self.path, 3)
+        self.assertFalse(list_backups(self.path))
+
     def test_open_manual_save_autosave_and_limit_one_rotation(self):
         source = open_source(self.path, 1)
         recovery = source.load_backup

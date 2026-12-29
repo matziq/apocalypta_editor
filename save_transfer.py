@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from es3_parser import parse
+from es3_parser import decode_save_text, parse
 from storage_primitives import create_verified_backup, digest, read_bounded
 from windows_file_safety import fingerprint, hold_unchanged, policy_lock, replace_file
 
@@ -78,7 +78,7 @@ def _snapshot(folder: Path, *, complete: bool,
             raise OSError(f"Not a regular single-link save: {path}")
         with hold_unchanged(path, identity):
             content = read_bounded(path)
-            parse(content.decode("utf-8-sig"))
+            parse(decode_save_text(content, path.name))
             files.append(SaveFile(path.name, content, identity, path.stat().st_mtime_ns))
     if complete and (not any(f.name.casefold() == "savesettings.es3" for f in files)
                      or not any(f.name.casefold().startswith("savegame") for f in files)):

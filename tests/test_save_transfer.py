@@ -97,6 +97,13 @@ class SaveTransferTests(unittest.TestCase):
         self.assertEqual(transfer_saves(plan, confirmed=False), 0)
         self.assertFalse(self.destination.exists())
 
+    def test_zero_filled_settings_blocks_transfer_before_writing(self):
+        settings = self.source / "SaveSettings.es3"
+        settings.write_bytes(bytes(len(SLOT_SETTINGS)))
+        with self.assertRaisesRegex(ValueError, r"SaveSettings\.es3 contains only zero bytes"):
+            prepare_transfer(self.source, self.destination, export=True)
+        self.assertFalse(self.destination.exists())
+
     def test_changed_source_or_destination_is_rejected(self):
         for change_source in (True, False):
             with self.subTest(change_source=change_source):

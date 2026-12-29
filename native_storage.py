@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from es3_document import inspect_document, serialize_document
-from es3_parser import MAX_BYTES, at, parse
+from es3_parser import MAX_BYTES, at, decode_save_text, parse
 from storage_primitives import create_verified_backup, digest, list_backups, read_bounded
 from windows_file_safety import delete_unchanged, fingerprint, hold_unchanged, replace_file
 
@@ -92,7 +92,7 @@ def open_source(path: Path, backup_limit: int) -> Source:
     if path.suffix.lower() != ".es3" or not path.is_file():
         raise ValueError("Choose an .es3 save file.")
     content = read_bounded(path)
-    inspect_document(content.decode("utf-8"))
+    inspect_document(decode_save_text(content, path.name))
     current_hash = digest(content)
     backup = _recovery_point(path, content) if limit else None
     if digest(read_bounded(path)) != current_hash:
@@ -169,7 +169,7 @@ def update_slot_timestamp(slot: Path, backup_limit: int, *, prune: bool = True) 
     if fingerprint(path) is None:
         raise ValueError("SaveSettings.es3 is not a regular single-link file.")
     content = read_bounded(path)
-    text = content.decode("utf-8")
+    text = decode_save_text(content, path.name)
     record = at(parse(text), key)
     declared, value = at(record, "__type"), at(record, "value")
     if (declared is None or declared.kind != "string" or declared.value != "string"

@@ -26,6 +26,20 @@ class ParseError(ValueError):
     """The input is not a safely parseable ES3 text save."""
 
 
+def decode_save_text(content: bytes, filename: str) -> str:
+    """Decode an on-disk save without changing its BOM or line endings."""
+    if content and content.count(0) == len(content):
+        raise ParseError(
+            f"{filename} contains only zero bytes; it has no readable save data. "
+            "Keep the original and open a verified backup or cloud copy instead. "
+            "If using a .bak file, rename a copy to .es3."
+        )
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParseError(f"{filename} is not a UTF-8 text save. Encrypted or binary saves are not supported.") from exc
+
+
 def parse(text: str) -> Node:
     if not isinstance(text, str) or not text.strip():
         raise ParseError("The save is empty.")
@@ -117,7 +131,7 @@ def parse(text: str) -> Node:
             fail("Unterminated string")
         match = _TOKEN.match(text, pos)
         if not match:
-            fail("Expected a value; encrypted and binary saves are not supported")
+            fail("Expected a value")
         raw = match.group()
         pos = match.end()
         if raw == "null":

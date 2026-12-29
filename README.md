@@ -256,6 +256,7 @@ Only UTF-8 text up to 20 MiB is accepted. Invalid UTF-8, encrypted/binary data, 
 ## Troubleshooting
 
 - **No save found:** use **Browse...** and select an existing `.es3` file. The game installation directory is not the save directory.
+- **Save contains only zero bytes:** this file has no readable save data; it is not an encrypted save. Keep it and any mod sidecars intact. Use **Browse...** to open a separate copy of a known-good backup or cloud save. If the backup ends in `.bak`, rename the copy to `.es3`. **Load newest** will not silently fall back to an older slot.
 - **Save changed externally:** close the game, reopen the current save, and restage the desired edits; stale data is never overwritten.
 - **Autosave stopped or backup cleanup is incomplete:** resolve the displayed filesystem or backup error, apply retention again if needed, then turn autosave off and on to retry.
 - **Settings cannot be read or saved:** check permissions for `editor_settings.json` next to the executable. Linked, malformed, or invalid settings are rejected.
