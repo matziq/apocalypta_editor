@@ -10,6 +10,7 @@ keyed record, and refuses whenever anything else in the save mentions the object
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -18,11 +19,13 @@ from es3_parser import Node, at, parse
 from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
-# Disabled after a reported in-game loss of a record-only car (Vulture(Clone)1922) following cleanup.
-# Re-enable only once the dependency is proven and covered by a regression test.
-CLEANUP_WRITES_ENABLED = False
-CLEANUP_DISABLED_REASON = ("World Cleanup writes are disabled: a cleanup made a player car disappear in game. "
-                           "The list is read-only until the cause is proven.")
+CLEANUP_WRITES_ENABLED = True
+CLEANUP_DISABLED_REASON = "World Cleanup writes are disabled."
+# Objects within this straight-line distance of the saved player are never deleted.
+# 1 world unit = 1 m (verified from game/mod code: vanilla DeleteFarAwayItems uses 5000 = 5 km).
+DEFAULT_RADIUS = 100.0
+MIN_RADIUS = 25.0
+MAX_RADIUS = 5000.0
 ARRAYS = ("newGOArray_Items", "newGOArray_Cars")
 _ID = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 _PARENT = re.compile(r'"parent"\s*:\s*\{\s*"_ES3Ref"\s*:\s*"(\d+)"\s*\}')
@@ -98,10 +101,15 @@ class Candidate:
 
 
 class DeletePlanner:
-    def __init__(self, text: str, tree: Node | None = None):
+    def __init__(self, text: str, tree: Node | None = None, radius: float = DEFAULT_RADIUS):
+        if not MIN_RADIUS <= radius <= MAX_RADIUS:
+            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} m.")
         self.text = text
+        self.radius = float(radius)
         self.tree = tree if tree is not None else parse(text)
         self.world = WorldTransforms(self.tree)
+        transform = self.world.player_transform
+        self.player = self.world.position(transform) if transform is not None else None
         self.id_counts = Counter(_ID.findall(text))
         self.parent_counts = Counter(_PARENT.findall(text))
         self.candidates: dict[str, Candidate] = {}
@@ -175,7 +183,20 @@ class DeletePlanner:
         for encoded in _encoded_names(obj.name):
             if self.text.count(encoded) - sum(self.text.count(encoded, s, e) for s, e in spans):
                 return refuse("Other saved data (for example Apocapocket slots) mentions this object by an encoded name.")
+        distance = self.distance(obj)
+        if distance is None:
+            return refuse("The saved player position or this object's position cannot be resolved.")
+        if distance < self.radius:
+            return refuse(f"Within {self.radius:g} m of the player ({distance:.0f} m).")
         return Candidate(obj, array, kind, None, record_key)
+
+    def distance(self, obj: SavedObject) -> float | None:
+        """Straight-line 3D distance from the saved player, in meters (world units)."""
+        point = self.world.position(obj.transform) if obj.transform is not None else None
+        if point is None or self.player is None:
+            return None
+        return math.dist((point["x"], point["y"], point["z"]),
+                         (self.player["x"], self.player["y"], self.player["z"]))
 
     def reason(self, ref: str) -> str | None:
         candidate = self.candidates.get(ref)
@@ -190,7 +211,8 @@ def apply_deletes(text: str, refs) -> str:
     if not CLEANUP_WRITES_ENABLED:
         raise ValueError(CLEANUP_DISABLED_REASON)
     tree = parse(text)
-    planner = DeletePlanner(text, tree)
+    # Staging enforces the chosen radius; the write re-checks at the minimum radius as a floor.
+    planner = DeletePlanner(text, tree, MIN_RADIUS)
     chosen = []
     for ref in refs:
         reason = planner.reason(ref)

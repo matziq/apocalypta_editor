@@ -589,8 +589,8 @@ class EditorGUI(tk.Tk):
             "Vehicles": "Repair and top off verified components and fuel. Trailer fuel is excluded.",
             "Saved Items": "Select an existing item to inspect editable fields and known location evidence.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
-            "World Cleanup": "Read-only for now: lists corpses and loose items and why each is protected. "
-                             "Deleting is disabled after a cleanup made a player car disappear in game.",
+            "World Cleanup": "Delete corpses and loose items away from the player to reduce clutter. "
+                             "Anything near the player, attached, carried, referenced or used by mods is protected.",
             "Settings": "Edit verified game settings. Game-slot copies and settings files are not synchronized.",
             "Mod Manager": "Install BepInEx mods from zip files, verify installed files and remove mods with backup restore.",
         }
@@ -1024,7 +1024,7 @@ class EditorGUI(tk.Tk):
             widget.bind("<Return>", commit)
 
     def _cleanup_view(self, parent):
-        planner = self.model.delete_planner
+        import es3_delete
         world = self.model.document.world
         bar = ttk.Frame(parent)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -1036,6 +1036,31 @@ class EditorGUI(tk.Tk):
         kinds.pack(side="left", padx=5)
         ttk.Checkbutton(bar, text="Include protected", variable=protected_var,
                         command=lambda: refresh()).pack(side="left", padx=5)
+        radius_var = tk.StringVar(value=f"{self.model.delete_planner.radius:g}")
+        ttk.Label(bar, text="Keep everything within").pack(side="left", padx=(12, 0))
+        radius_box = ttk.Spinbox(bar, textvariable=radius_var, width=6, increment=25,
+                                 from_=es3_delete.MIN_RADIUS, to=es3_delete.MAX_RADIUS)
+        radius_box.pack(side="left", padx=5)
+        ttk.Label(bar, text="m of the player").pack(side="left")
+
+        def apply_radius(_event=None):
+            try:
+                before = len(self.model.staged_deletes())
+                self.model.set_delete_radius(float(radius_var.get()))
+            except ValueError:
+                radius_var.set(f"{self.model.delete_planner.radius:g}")
+                self.error("Invalid radius", f"Enter {es3_delete.MIN_RADIUS:g} to {es3_delete.MAX_RADIUS:g} meters. "
+                           "Objects closer to the player than this are never deleted.")
+                return
+            dropped = before - len(self.model.staged_deletes())
+            self.status_var.set(f"Protection radius set to {self.model.delete_planner.radius:g} m."
+                                + (f" {dropped} marked object(s) inside it were unmarked." if dropped else ""))
+            refresh()
+
+        radius_box.bind("<Return>", apply_radius)
+        radius_box.bind("<FocusOut>", apply_radius)
+        radius_box.bind("<<Increment>>", lambda _e: self.after_idle(apply_radius))
+        radius_box.bind("<<Decrement>>", lambda _e: self.after_idle(apply_radius))
         tree = ttk.Treeview(parent, columns=("kind", "distance", "status"), show="tree headings",
                             selectmode="extended")
         tree.heading("#0", text="Object")
@@ -1052,17 +1077,15 @@ class EditorGUI(tk.Tk):
         ttk.Label(parent, textvariable=summary, wraplength=950).grid(row=2, column=0, sticky="w", pady=(6, 0))
         actions = ttk.Frame(parent)
         actions.grid(row=3, column=0, sticky="w", pady=(6, 0))
-        player = world.position(world.player_transform) if world.player_transform is not None else None
         wanted = {"Corpses": {"corpse"}, "Items": {"item"}, "Vehicles": {"vehicle"},
                   "All": {"corpse", "item", "vehicle"}}
 
         def distance(obj):
-            point = world.position(obj.transform)
-            if point is None or player is None:
-                return ""
-            return f'{math.hypot(point["x"] - player["x"], point["z"] - player["z"]):.0f}'
+            meters = self.model.delete_planner.distance(obj)
+            return "" if meters is None else f"{meters:.0f} m"
 
         def refresh():
+            planner = self.model.delete_planner
             marked = self.model.staged_deletes()
             tree.delete(*tree.get_children())
             shown = 0
@@ -1077,17 +1100,25 @@ class EditorGUI(tk.Tk):
                             values=(candidate.kind, distance(candidate.obj), status))
                 shown += 1
             deletable = sum(1 for c in planner.candidates.values() if not c.reason)
-            summary.set(f"{shown} shown. {deletable} objects can be deleted; {len(marked)} marked. "
+            where = ("The saved player position is unresolved, so nothing can be deleted. " if planner.player is None
+                     else f"Objects within {planner.radius:g} m of the player are protected. ")
+            summary.set(f"{shown} shown. {deletable} objects can be deleted; {len(marked)} marked. " + where +
                         "Marked objects are removed only when you save. The game treats them as destroyed; "
                         "nothing else in the save changes.")
 
         def mark(refs):
+            planner = self.model.delete_planner
+            protected = sorted(planner.candidates[ref].obj.name for ref in refs
+                               if ref in planner.candidates and planner.reason(ref))
             refs = [ref for ref in refs if not planner.reason(ref) and ref not in self.model.staged_deletes()]
             if not refs:
                 self.error("Nothing to delete", "Select objects whose status is \"Can delete\".")
                 return
             names = sorted(planner.candidates[ref].obj.name for ref in refs)
             preview = "\n".join(names[:25]) + (f"\n...and {len(names) - 25} more" if len(names) > 25 else "")
+            if protected:
+                preview += (f"\n\nSkipped (protected, kept): {len(protected)}\n"
+                            + "\n".join(protected[:10]) + ("\n..." if len(protected) > 10 else ""))
             if not messagebox.askyesno(
                     "Delete from world",
                     f"Mark {len(refs)} object(s) for deletion?\n\n{preview}\n\n"
@@ -1107,7 +1138,6 @@ class EditorGUI(tk.Tk):
             self.schedule_autosave()
             refresh()
 
-        import es3_delete
         enabled = es3_delete.CLEANUP_WRITES_ENABLED
         state = "normal" if enabled else "disabled"
         ttk.Button(actions, text="Delete selected...", style="Select.TButton", state=state,

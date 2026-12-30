@@ -11,19 +11,19 @@ from es3_world import WorldTransforms
 WRAPPER = "ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass"
 
 
-def obj(name, ref, transform, parent=None, active=True, prefab_refs=None):
+def obj(name, ref, transform, parent=None, active=True, prefab_refs=None, pos=(500, 0, 500)):
     data = {"__type": "GameObject", "_ES3Ref": ref, "transformID": transform, "name": name,
             "active": active, "components": [{
                 "__type": "Transform", "_ES3Ref": transform, "goID": ref,
                 "parent": {"_ES3Ref": parent} if parent else None,
-                "localPosition": {"x": 1, "y": 0, "z": 1}}]}
+                "localPosition": {"x": pos[0], "y": pos[1], "z": pos[2]}}]}
     if prefab_refs:
         data["es3Prefab"] = {"prefabId": "1000000000000000001", "refs": prefab_refs}
     return data
 
 
 def save_text():
-    player = obj("Player", "1111111111", "1111111112")
+    player = obj("Player", "1111111111", "1111111112", pos=(0, 0, 0))
     corpse = obj("Rat_Dead(Clone)7", "2000000001", "2000000002")
     item = obj("bandage_1(Clone)8", "3000000001", "3000000002")
     named = obj("akms(Clone)9", "4000000001", "4000000002")
@@ -112,7 +112,46 @@ class DeleteTests(unittest.TestCase):
                                       "item:3000000001:1:Quantity": "5"})
 
 
+class PlayerRadiusTests(unittest.TestCase):
+    def planner_with(self, corpse_pos, player_pos=(0, 0, 0), radius=100):
+        data = json.loads(save_text())
+        player = data["Player"]["value"]["objs"]["Player"]["components"][0]["localPosition"]
+        corpse = data["newGOArray_Items"]["value"]["array"][0]["components"][0]["localPosition"]
+        if player_pos is None:
+            del data["Player"]
+        else:
+            player.update(zip("xyz", player_pos))
+        corpse.update(zip("xyz", corpse_pos))
+        return DeletePlanner(json.dumps(data), radius=radius)
+
+    def test_radius_boundary_is_3d_meters(self):
+        self.assertIn("Within 100 m", self.planner_with((99.9, 0, 0)).reason("2000000001"))
+        self.assertIsNone(self.planner_with((100, 0, 0)).reason("2000000001"))
+        self.assertIn("Within 100 m", self.planner_with((60, 79.9, 0)).reason("2000000001"))
+        self.assertIsNone(self.planner_with((60, 0, 80), radius=25).reason("2000000001"))
+        for radius in (0, 24.9, 5001):
+            with self.subTest(radius=radius), self.assertRaises(ValueError):
+                self.planner_with((500, 0, 500), radius=radius)
+
+    def test_unresolved_player_refuses_everything(self):
+        planner = self.planner_with((500, 0, 500), player_pos=None)
+        self.assertTrue(planner.candidates)
+        self.assertTrue(all(c.reason for c in planner.candidates.values()))
+
+    def test_model_radius_change_unmarks_objects_inside_it(self):
+        model = EditorModel(save_text().encode())
+        self.assertEqual(model.stage_deletes(["2000000001"])[0], 1)
+        model.set_delete_radius(1000)
+        self.assertEqual(model.staged_deletes(), set())
+        self.assertIn("Within 1000 m", model.delete_planner.reason("2000000001"))
+
+
 class CleanupDisabledTests(unittest.TestCase):
+    def setUp(self):
+        disabled = patch("es3_delete.CLEANUP_WRITES_ENABLED", False)
+        disabled.start()
+        self.addCleanup(disabled.stop)
+
     def test_cleanup_writes_are_disabled_everywhere(self):
         text = save_text()
         model = EditorModel(text.encode())
