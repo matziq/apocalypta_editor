@@ -736,6 +736,49 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_world_cleanup_marks_previews_and_deletes_only_safe_objects(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = save_text().encode("utf-8")
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.settings["autosave"] = False
+                app.show_task("World Cleanup")
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                self.assertEqual(set(tree.get_children()), {"2000000001"})
+                tree.selection_set(tree.get_children())
+                with patch("native_gui.messagebox.askyesno", return_value=False) as ask:
+                    self.button(app, "Delete selected...").invoke()
+                self.assertIn("Rat_Dead(Clone)7", ask.call_args.args[1])
+                self.assertEqual(app.model.changes(), {})
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                app.update()
+                self.assertEqual(set(tree.get_children()), {"2000000001", "3000000001"})
+                tree.selection_set("2000000001")
+                with patch("native_gui.messagebox.askyesno", return_value=True), \
+                        patch("native_gui.messagebox.showerror", side_effect=AssertionError):
+                    self.button(app, "Delete selected...").invoke()
+                    self.assertEqual(app.model.staged_deletes(), {"2000000001"})
+                    self.assertTrue(app.save())
+                data = json.loads(path.read_text(encoding="utf-8"))
+                names = [o["name"] for o in data["newGOArray_Items"]["value"]["array"]]
+                self.assertNotIn("Rat_Dead(Clone)7", names)
+                self.assertNotIn("Rat_Dead(Clone)7", data)
+                self.assertIn("bandage_1(Clone)8", names)
+                self.assertIn("akms(Clone)9", names)
+                backups = list(root.glob("SaveGame1.es3.*.bak"))
+                self.assertTrue(any(b.read_bytes() == original for b in backups))
+            finally:
+                app.destroy()
+
     def test_canceling_zero_retention_preserves_existing_backup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

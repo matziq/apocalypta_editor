@@ -86,11 +86,20 @@ def inspect_document(text: str) -> Document:
 
 
 def serialize_document(text: str, changes: dict) -> str:
+    from es3_delete import DELETE_PREFIX, apply_deletes
+    deletes = {key.removeprefix(DELETE_PREFIX) for key, value in changes.items()
+               if key.startswith(DELETE_PREFIX) and value is True}
     moves = {key.removeprefix(MOVE_PREFIX): value for key, value in changes.items()
              if key.startswith(MOVE_PREFIX)}
-    scalars = {key: value for key, value in changes.items() if not key.startswith(MOVE_PREFIX)}
+    scalars = {key: value for key, value in changes.items()
+               if not key.startswith((MOVE_PREFIX, DELETE_PREFIX))}
+    conflicts = (set(moves) | {key.split(":")[1] for key in scalars
+                               if key.startswith(("item:", "vehicle:")) and key.count(":") >= 2}) & deletes
+    if conflicts:
+        raise ValueError("An object marked for deletion also has other edits; reset its edits first.")
     text = apply_moves(text, moves)
     document = inspect_document(text)
     result = serialize_fields(text, scalars, document.fields)
+    result = apply_deletes(result, deletes)
     inspect_document(result)
     return result

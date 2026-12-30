@@ -31,6 +31,7 @@ class SavedObject:
     parent_state: str
     transform: Node | None
     object: Node
+    source: str = "array"
 
 
 def _value(node: Node | None):
@@ -70,10 +71,53 @@ def game_objects(tree: Node, key: str) -> list[SavedObject]:
     return result
 
 
+VEHICLE_HINGES = ("hinge_engine", "hinge_radiator", "hinge_exhaust")
+RECORD_WRAPPER = "ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass"
+
+
+def record_only_cars(tree: Node, known: list[SavedObject]) -> list[SavedObject]:
+    """Vehicles whose GameObject is saved only as the `owner` of their own keyed record.
+
+    Some saves omit a car from newGOArray_Cars while its keyed record still carries the
+    complete GameObject (prefab ID, transform) and the three vehicle hinge GameObjects.
+    """
+    if tree.kind != "object":
+        return []
+    taken = Counter(obj.ref for obj in known if obj.ref is not None)
+    found = []
+    for key, record in tree.props.items():
+        if _value(at(record, "__type")) != RECORD_WRAPPER:
+            continue
+        data = at(record, "value", "objs")
+        owner = at(data, "owner")
+        if owner is None or owner.kind != "object" or _value(at(owner, "__type")) != "GameObject":
+            continue
+        if not all(_value(at(data, hinge, "__type")) == "GameObject" for hinge in VEHICLE_HINGES):
+            continue
+        ref, transform_id = _value(at(owner, "_ES3Ref")), _value(at(owner, "transformID"))
+        transform = _transform(owner)
+        if (_value(at(owner, "name")) != key or not isinstance(ref, str) or not ref
+                or taken[ref] or not isinstance(transform_id, str)
+                or not isinstance(_value(at(owner, "es3Prefab", "prefabId")), str)
+                or transform is None or _value(at(transform, "_ES3Ref")) != transform_id
+                or _value(at(transform, "goID")) != ref):
+            continue
+        parent = at(transform, "parent")
+        parent_ref = _value(at(parent, "_ES3Ref"))
+        parent_state = ("root" if parent is not None and parent.kind == "null"
+                        else "linked" if isinstance(parent_ref, str) and parent_ref else "unresolved")
+        found.append(SavedObject(len(known) + len(found), key, ref, transform_id,
+                                 parent_ref if isinstance(parent_ref, str) else None,
+                                 parent_state, transform, owner, "record"))
+    refs = Counter(obj.ref for obj in found)
+    return [obj for obj in found if refs[obj.ref] == 1]
+
+
 class WorldTransforms:
     def __init__(self, tree: Node):
         self.items = game_objects(tree, "newGOArray_Items")
         self.cars = game_objects(tree, "newGOArray_Cars")
+        self.cars += record_only_cars(tree, self.items + self.cars)
         player = at(tree, "Player", "value", "objs", "Player")
         player_transform = _transform(player)
         player_ref = _value(at(player, "_ES3Ref"))

@@ -1,0 +1,128 @@
+import json
+import unittest
+
+from editor_model import EditorModel
+from es3_delete import DELETE_PREFIX, DeletePlanner, apply_deletes
+from es3_document import inspect_document, serialize_document
+from es3_parser import parse
+from es3_world import WorldTransforms
+
+WRAPPER = "ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass"
+
+
+def obj(name, ref, transform, parent=None, active=True, prefab_refs=None):
+    data = {"__type": "GameObject", "_ES3Ref": ref, "transformID": transform, "name": name,
+            "active": active, "components": [{
+                "__type": "Transform", "_ES3Ref": transform, "goID": ref,
+                "parent": {"_ES3Ref": parent} if parent else None,
+                "localPosition": {"x": 1, "y": 0, "z": 1}}]}
+    if prefab_refs:
+        data["es3Prefab"] = {"prefabId": "1000000000000000001", "refs": prefab_refs}
+    return data
+
+
+def save_text():
+    player = obj("Player", "1111111111", "1111111112")
+    corpse = obj("Rat_Dead(Clone)7", "2000000001", "2000000002")
+    item = obj("bandage_1(Clone)8", "3000000001", "3000000002")
+    named = obj("akms(Clone)9", "4000000001", "4000000002")
+    holder = obj("box(Clone)10", "5000000001", "5000000002", prefab_refs={"1": "5000000009"})
+    held = obj("ammo(Clone)11", "6000000001", "6000000002", parent="5000000009")
+    hidden = obj("cigar(Clone)12", "7000000001", "7000000002", active=False)
+    car = obj("PipeRat(Clone)13", "8000000001", "8000000002")
+    return json.dumps({
+        "Player": {"__type": WRAPPER, "value": {"objs": {"Player": player}}},
+        "bandage_1(Clone)8": {"__type": WRAPPER, "value": {"objs": {
+            "Quantity": {"__type": "int", "value": 3}, "owner": {"_ES3Ref": "3000000001"}}}},
+        "Rat_Dead(Clone)7": {"__type": "System.Object", "value": 1},
+        "ModLog": {"__type": "string", "value": "picked up akms(Clone)9"},
+        "WildWasteland.LightSwitches.8000000001": {"__type": "bool", "value": True},
+        "newGOArray_Items": {"__type": WRAPPER, "value": {"array": [
+            corpse, item, named, holder, held, hidden]}},
+        "newGOArray_Cars": {"__type": WRAPPER, "value": {"array": [car]}},
+    }, indent=1)
+
+
+class DeleteTests(unittest.TestCase):
+    def test_planner_allows_only_unreferenced_loose_objects(self):
+        planner = DeletePlanner(save_text())
+        reasons = {c.obj.name: c.reason for c in planner.candidates.values()}
+        self.assertIsNone(reasons["Rat_Dead(Clone)7"])
+        self.assertIsNone(reasons["bandage_1(Clone)8"])
+        self.assertIn("mentions this object by name", reasons["akms(Clone)9"])
+        self.assertIn("attached to this object", reasons["box(Clone)10"])
+        self.assertIn("Attached", reasons["ammo(Clone)11"])
+        self.assertIn("Inactive", reasons["cigar(Clone)12"])
+        self.assertIn("refers to this object", reasons["PipeRat(Clone)13"])
+        self.assertEqual(planner.candidates["2000000001"].kind, "corpse")
+
+    def test_delete_removes_entry_and_own_record_only(self):
+        text = save_text()
+        result = apply_deletes(text, ["2000000001", "3000000001"])
+        data = json.loads(result)
+        names = [o["name"] for o in data["newGOArray_Items"]["value"]["array"]]
+        self.assertEqual(names, ["akms(Clone)9", "box(Clone)10", "ammo(Clone)11", "cigar(Clone)12"])
+        self.assertNotIn("bandage_1(Clone)8", data)
+        self.assertNotIn("Rat_Dead(Clone)7", data)
+        original = json.loads(text)
+        for key in ("Player", "ModLog", "WildWasteland.LightSwitches.8000000001", "newGOArray_Cars"):
+            self.assertEqual(data[key], original[key])
+        tree = parse(result)
+        for key in ("Player", "ModLog", "newGOArray_Cars"):
+            node, old = tree.props[key], parse(text).props[key]
+            self.assertEqual(result[node.start:node.end], text[old.start:old.end])
+        self.assertEqual(apply_deletes(text, []), text)
+
+    def test_delete_every_array_member_and_refusals_write_nothing(self):
+        text = save_text()
+        cars_only = apply_deletes(text, ["2000000001", "3000000001"])
+        self.assertEqual(len(WorldTransforms(parse(cars_only)).items), 4)
+        for ref in ("4000000001", "6000000001", "8000000001", "999"):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                apply_deletes(text, [ref])
+
+    def test_model_stages_deletes_and_rejects_conflicting_edits(self):
+        text = save_text()
+        model = EditorModel(text.encode())
+        marked, refused = model.stage_deletes(["2000000001", "4000000001"])
+        self.assertEqual((marked, len(refused)), (1, 1))
+        changes = model.changes()
+        self.assertEqual(changes, {DELETE_PREFIX + "2000000001": True})
+        result = serialize_document(text, changes)
+        self.assertNotIn("Rat_Dead(Clone)7", result)
+        model.unstage_deletes(["2000000001"])
+        self.assertEqual(model.changes(), {})
+        with self.assertRaises(ValueError):
+            serialize_document(text, {DELETE_PREFIX + "3000000001": True,
+                                      "item:3000000001:1:Quantity": "5"})
+
+
+class RecordOnlyVehicleTests(unittest.TestCase):
+    def test_car_saved_only_in_its_record_is_a_vehicle_with_mounted_engine(self):
+        car = obj("Vulture(Clone)1922", "9000000001", "9000000002")
+        car["es3Prefab"] = {"prefabId": "8734799950597450027", "refs": {}}
+        hinges = {key: {"__type": "GameObject", "_ES3Ref": f"91000000{i}1", "transformID": f"91000000{i}2",
+                        "name": key, "components": [{"__type": "Transform", "_ES3Ref": f"91000000{i}2",
+                                                     "goID": f"91000000{i}1", "parent": {"_ES3Ref": "9000000002"}}]}
+                  for i, key in enumerate(("hinge_engine", "hinge_radiator", "hinge_exhaust"))}
+        engine = obj("3.7L I6 145HP 292Nm Gasoline(Clone)2691", "9200000001", "9200000002",
+                     parent=hinges["hinge_engine"]["transformID"])
+        text = json.dumps({
+            "Player": {"__type": WRAPPER, "value": {"objs": {"Player": obj("Player", "1111111111", "1111111112")}}},
+            "Vulture(Clone)1922": {"__type": WRAPPER, "value": {"objs": {
+                "Liquid": {"__type": "float", "value": 10}, "LiquidCapacity": {"__type": "float", "value": 61},
+                "owner": car, **hinges}}},
+            "newGOArray_Items": {"__type": WRAPPER, "value": {"array": [engine]}},
+            "newGOArray_Cars": {"__type": WRAPPER, "value": {"array": []}},
+        })
+        document = inspect_document(text)
+        self.assertEqual([v.name for v in document.vehicles], ["Vulture(Clone)1922"])
+        self.assertEqual(document.items[0].location, "Attached to Vulture(Clone)1922 (Engine)")
+        self.assertIn("This object is not in the saved object lists.",
+                      DeletePlanner(text).reason("9000000001"))
+        renamed = text.replace('"name": "Vulture(Clone)1922"', '"name": "Other(Clone)1"', 1)
+        self.assertEqual(WorldTransforms(parse(renamed)).cars, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

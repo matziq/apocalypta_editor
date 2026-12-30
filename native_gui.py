@@ -207,7 +207,7 @@ class EditorGUI(tk.Tk):
         nav = ttk.Frame(shell)
         nav.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         ttk.Label(nav, text="Choose a task:").pack(side="left", padx=(0, 8))
-        for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings", "Mod Manager"):
+        for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
             ttk.Button(nav, text=task, command=lambda name=task: self.show_task(name)).pack(side="left", padx=2)
         controls = ttk.Frame(shell)
         controls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
@@ -589,6 +589,8 @@ class EditorGUI(tk.Tk):
             "Vehicles": "Repair and top off verified components and fuel. Trailer fuel is excluded.",
             "Saved Items": "Select an existing item to inspect editable fields and known location evidence.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
+            "World Cleanup": "Delete corpses and loose items from the world to reduce clutter. "
+                             "Anything referenced elsewhere, attached, carried or used by mods is protected.",
             "Settings": "Edit verified game settings. Game-slot copies and settings files are not synchronized.",
             "Mod Manager": "Install BepInEx mods from zip files, verify installed files and remove mods with backup restore.",
         }
@@ -606,6 +608,9 @@ class EditorGUI(tk.Tk):
         if task == "Item Map":
             content.bind("<Configure>", self._resize_map_shell)
             self._map_view(content)
+            return
+        if task == "World Cleanup":
+            self._cleanup_view(content)
             return
         toolbar = ttk.Frame(content)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -835,7 +840,7 @@ class EditorGUI(tk.Tk):
 
     def _apply_task_theme(self):
         weight = {"Player & Supplies": 0.02, "Vehicles": 0.06, "Saved Items": 0.10,
-                  "Item Map": 0.14, "Settings": 0.04, "Mod Manager": 0.08}[self.active_task]
+                  "Item Map": 0.14, "World Cleanup": 0.06, "Settings": 0.04, "Mod Manager": 0.08}[self.active_task]
         base, accent = self.colors.get("surface", "#f7f3e5"), self.colors.get("accent", "#883b22")
         tint = "#" + "".join(f"{round(int(base[i:i+2], 16) * (1-weight) + int(accent[i:i+2], 16) * weight):02x}"
                               for i in (1, 3, 5))
@@ -1017,6 +1022,99 @@ class EditorGUI(tk.Tk):
                     self.schedule_autosave()
             widget.bind("<FocusOut>", commit)
             widget.bind("<Return>", commit)
+
+    def _cleanup_view(self, parent):
+        planner = self.model.delete_planner
+        world = self.model.document.world
+        bar = ttk.Frame(parent)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        kind_var = tk.StringVar(value="Corpses")
+        protected_var = tk.BooleanVar(value=False)
+        ttk.Label(bar, text="Show").pack(side="left")
+        kinds = ttk.Combobox(bar, textvariable=kind_var, state="readonly", width=12,
+                             values=("Corpses", "Items", "Vehicles", "All"))
+        kinds.pack(side="left", padx=5)
+        ttk.Checkbutton(bar, text="Include protected", variable=protected_var,
+                        command=lambda: refresh()).pack(side="left", padx=5)
+        tree = ttk.Treeview(parent, columns=("kind", "distance", "status"), show="tree headings",
+                            selectmode="extended")
+        tree.heading("#0", text="Object")
+        tree.heading("kind", text="Kind")
+        tree.heading("distance", text="From player")
+        tree.heading("status", text="Status")
+        tree.column("#0", width=280)
+        tree.column("kind", width=80)
+        tree.column("distance", width=100, anchor="e")
+        tree.column("status", width=520)
+        tree.grid(row=1, column=0, sticky="nsew")
+        self.scaled_trees.append(tree)
+        summary = tk.StringVar()
+        ttk.Label(parent, textvariable=summary, wraplength=950).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        actions = ttk.Frame(parent)
+        actions.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        player = world.position(world.player_transform) if world.player_transform is not None else None
+        wanted = {"Corpses": {"corpse"}, "Items": {"item"}, "Vehicles": {"vehicle"},
+                  "All": {"corpse", "item", "vehicle"}}
+
+        def distance(obj):
+            point = world.position(obj.transform)
+            if point is None or player is None:
+                return ""
+            return f'{math.hypot(point["x"] - player["x"], point["z"] - player["z"]):.0f}'
+
+        def refresh():
+            marked = self.model.staged_deletes()
+            tree.delete(*tree.get_children())
+            shown = 0
+            for ref, candidate in sorted(planner.candidates.items(), key=lambda kv: kv[1].obj.name):
+                if candidate.kind not in wanted[kind_var.get()]:
+                    continue
+                if candidate.reason and not protected_var.get():
+                    continue
+                status = ("Marked for deletion" if ref in marked
+                          else f"Protected: {candidate.reason}" if candidate.reason else "Can delete")
+                tree.insert("", "end", iid=ref, text=candidate.obj.name,
+                            values=(candidate.kind, distance(candidate.obj), status))
+                shown += 1
+            deletable = sum(1 for c in planner.candidates.values() if not c.reason)
+            summary.set(f"{shown} shown. {deletable} objects can be deleted; {len(marked)} marked. "
+                        "Marked objects are removed only when you save. The game treats them as destroyed; "
+                        "nothing else in the save changes.")
+
+        def mark(refs):
+            refs = [ref for ref in refs if not planner.reason(ref) and ref not in self.model.staged_deletes()]
+            if not refs:
+                self.error("Nothing to delete", "Select objects whose status is \"Can delete\".")
+                return
+            names = sorted(planner.candidates[ref].obj.name for ref in refs)
+            preview = "\n".join(names[:25]) + (f"\n...and {len(names) - 25} more" if len(names) > 25 else "")
+            if not messagebox.askyesno(
+                    "Delete from world",
+                    f"Mark {len(refs)} object(s) for deletion?\n\n{preview}\n\n"
+                    "They are removed from the save at the next save or autosave (a verified backup is made first). "
+                    "This cannot be undone in the game; restore the backup to bring them back.",
+                    parent=self, default="no"):
+                return
+            marked, refused = self.model.stage_deletes(refs)
+            self.status_var.set(f"Marked {marked} object(s) for deletion. Save to apply; close the game first."
+                                + (f" {len(refused)} refused." if refused else ""))
+            self.schedule_autosave()
+            refresh()
+
+        def unmark():
+            self.model.unstage_deletes(tree.selection())
+            self.status_var.set("Selected objects are no longer marked for deletion.")
+            self.schedule_autosave()
+            refresh()
+
+        ttk.Button(actions, text="Delete selected...", style="Select.TButton",
+                   command=lambda: mark(tree.selection())).pack(side="left")
+        ttk.Button(actions, text="Delete all shown...", style="Bulk.TButton",
+                   command=lambda: mark(tree.get_children())).pack(side="left", padx=5)
+        ttk.Button(actions, text="Unmark selected", command=unmark).pack(side="left", padx=5)
+        kinds.bind("<<ComboboxSelected>>", lambda _e: refresh())
+        parent.rowconfigure(1, weight=1)
+        refresh()
 
     def _move_near_player(self, item, *, reopen):
         try:
@@ -1561,7 +1659,7 @@ def main():
                     raise ValueError("The smoke-test window did not start maximized.")
                 source = app.storage.open(path)
                 app.model = EditorModel(source.content)
-                for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "Settings", "Mod Manager"):
+                for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
                     app.show_task(task)
                     app.update()
                 app.after(100, app.destroy)

@@ -22,11 +22,49 @@ class EditorModel:
         self._planner = None
 
     def stage(self, identifier: str, value: str | bool) -> None:
-        if identifier not in self.by_id or self.by_id[identifier]["type"] == "move":
+        if identifier not in self.by_id or self.by_id[identifier]["type"] in ("move", "delete"):
             raise ValueError(f"Editing {identifier} is not supported.")
         if not isinstance(value, (str, bool)):
             raise ValueError("A draft must be text or a boolean.")
         self.drafts[identifier] = value
+
+    @property
+    def delete_planner(self):
+        if getattr(self, "_delete_planner", None) is None:
+            from es3_delete import DeletePlanner
+            self._delete_planner = DeletePlanner(self.content.decode("utf-8"))
+        return self._delete_planner
+
+    def stage_deletes(self, refs) -> tuple[int, list[str]]:
+        """Mark existing world objects for deletion; return (marked, refusals)."""
+        from es3_delete import DELETE_PREFIX
+        marked, refused = 0, []
+        for ref in refs:
+            candidate = self.delete_planner.candidates.get(ref)
+            reason = self.delete_planner.reason(ref)
+            name = candidate.obj.name if candidate else ref
+            edited = any(key.startswith((f"item:{ref}:", f"vehicle:{ref}:", f"move:{ref}"))
+                         for key in self.drafts)
+            if reason or edited:
+                refused.append(f"{name}: {reason or 'reset its other edits first.'}")
+                continue
+            identifier = DELETE_PREFIX + ref
+            self.by_id[identifier] = {
+                "id": identifier, "type": "delete", "label": f"Delete {name}", "value": False,
+                "help": "Removes this object from the world when the save is written."}
+            self.drafts[identifier] = True
+            marked += 1
+        return marked, refused
+
+    def unstage_deletes(self, refs) -> None:
+        from es3_delete import DELETE_PREFIX
+        for ref in refs:
+            self.drafts.pop(DELETE_PREFIX + ref, None)
+
+    def staged_deletes(self) -> set[str]:
+        from es3_delete import DELETE_PREFIX
+        return {key.removeprefix(DELETE_PREFIX) for key, value in self.drafts.items()
+                if key.startswith(DELETE_PREFIX) and value is True}
 
     @property
     def move_planner(self):
@@ -74,7 +112,7 @@ class EditorModel:
 
     def read(self, field: Mapping) -> dict:
         identifier = field["id"]
-        if field["type"] == "move":
+        if field["type"] in ("move", "delete"):
             return {"invalid": False, "value": self.drafts.get(identifier, field["value"])}
         if identifier not in self.drafts:
             return {"invalid": False, "value": field["value"]}
