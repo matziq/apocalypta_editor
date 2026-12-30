@@ -13,6 +13,8 @@ PALETTES = {
     ("apocalypse", False): ("#ead2bc", "#fff1df", "#2d211b", "#63483b", "#c19a7e", "#efd1b9", "#fff9ef", "#9b371d"),
     ("apocalypse", True): ("#18100d", "#2e2019", "#fff0dd", "#e0c5ae", "#805340", "#4b3023", "#21150f", "#ffad58"),
 }
+INPUT_STYLES = ("TEntry", "TSpinbox", "TCombobox")
+SELECT_BACKGROUND, SELECT_FOREGROUND = "#245a87", "#ffffff"
 THEME_LABELS = {
     "wasteland": "Wasteland", "desert": "Desert",
     "nuclear-winter": "Nuclear Winter", "apocalypse": "Apocalypse",
@@ -44,12 +46,20 @@ def apply(root, world: str, dark: bool, size: int) -> dict[str, str]:
     style.configure("TLabelframe.Label", background=canvas, foreground=ink)
     style.configure("TCheckbutton", background=canvas, foreground=ink)
     style.map("TCheckbutton", background=[("active", canvas)], foreground=[("disabled", muted)])
-    style.configure("TEntry", fieldbackground=entry, foreground=ink)
-    style.configure("TCombobox", fieldbackground=entry, foreground=ink, background=head)
-    style.map("TCombobox", fieldbackground=[("readonly", entry), ("disabled", surface)],
-              foreground=[("readonly", ink), ("disabled", muted)],
-              selectbackground=[("readonly", entry)], selectforeground=[("readonly", ink)])
-    style.configure("TCombobox", arrowcolor=ink)
+    for name in INPUT_STYLES:
+        style.configure(name, fieldbackground=entry, foreground=ink, background=head, insertcolor=ink,
+                        selectbackground=SELECT_BACKGROUND, selectforeground=SELECT_FOREGROUND,
+                        arrowcolor=ink, bordercolor=line, lightcolor=entry, darkcolor=entry)
+        style.map(name, fieldbackground=[("disabled", surface), ("readonly", entry)],
+                  foreground=[("disabled", muted), ("readonly", ink)],
+                  selectbackground=[("!focus", SELECT_BACKGROUND)],
+                  selectforeground=[("!focus", SELECT_FOREGROUND)],
+                  arrowcolor=[("disabled", muted)], background=[("active", line)])
+    # The Combobox drop-down is a classic Tk Listbox; it only follows the option database.
+    for option, value in (("background", entry), ("foreground", ink),
+                          ("selectBackground", SELECT_BACKGROUND), ("selectForeground", SELECT_FOREGROUND)):
+        root.option_add(f"*TCombobox*Listbox.{option}", value)
+    _restyle_open_popdowns(root, entry, ink)
     style.configure("TMenubutton", background=head, foreground=ink, arrowcolor=ink, bordercolor=line)
     style.map("TMenubutton", background=[("active", line)], foreground=[("disabled", muted)])
     style.configure("TScrollbar", background=head, troughcolor=canvas, arrowcolor=ink, bordercolor=line)
@@ -66,3 +76,16 @@ def apply(root, world: str, dark: bool, size: int) -> dict[str, str]:
     style.configure("Treeview.Heading", background=head, foreground=ink)
     style.map("Treeview", background=[("selected", "#245a87")], foreground=[("selected", "#ffffff")])
     return colors
+
+
+def _restyle_open_popdowns(root, entry: str, ink: str) -> None:
+    """Recolor Combobox drop-downs that were created before a theme change."""
+    pending = [root]
+    while pending:
+        widget = pending.pop()
+        pending.extend(widget.winfo_children())
+        if isinstance(widget, ttk.Combobox):
+            listbox = f"{widget}.popdown.f.l"
+            if root.tk.call("winfo", "exists", listbox):
+                root.tk.call(listbox, "configure", "-background", entry, "-foreground", ink,
+                             "-selectbackground", SELECT_BACKGROUND, "-selectforeground", SELECT_FOREGROUND)

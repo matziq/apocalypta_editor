@@ -681,10 +681,29 @@ class NativeGuiTests(unittest.TestCase):
                     ink, entry = app.colors["ink"], app.colors["entry"]
                     self.assertEqual(style.lookup("TCombobox", "fieldbackground", ["readonly"]), entry)
                     self.assertEqual(style.lookup("TCombobox", "foreground", ["readonly"]), ink)
-                    for name in ("TCombobox", "TMenubutton", "TScrollbar"):
+                    for name in ("TCombobox", "TMenubutton", "TScrollbar", "TSpinbox"):
                         self.assertEqual(style.lookup(name, "arrowcolor"), ink)
-                    light, dark_value = sorted((luminance(ink), luminance(entry)), reverse=True)
-                    self.assertGreaterEqual((light + 0.05) / (dark_value + 0.05), 4.5)
+
+                    def ratio(foreground, background):
+                        light, dark_value = sorted((luminance(foreground), luminance(background)), reverse=True)
+                        return (light + 0.05) / (dark_value + 0.05)
+
+                    for name in ("TEntry", "TSpinbox", "TCombobox"):
+                        for state in ([], ["readonly"], ["disabled"], ["focus"]):
+                            with self.subTest(world=world, dark=dark, widget=name, state=state):
+                                foreground = style.lookup(name, "foreground", state)
+                                background = style.lookup(name, "fieldbackground", state)
+                                self.assertGreaterEqual(ratio(foreground, background), 4.5)
+                        self.assertEqual(style.lookup(name, "insertcolor"), ink)
+                        self.assertGreaterEqual(ratio(style.lookup(name, "selectforeground", ["!focus"]),
+                                                      style.lookup(name, "selectbackground", ["!focus"])), 4.5)
+                    combo = ttk.Combobox(app, values=("a",))
+                    popdown = app.tk.call("ttk::combobox::PopdownWindow", combo)
+                    listbox = f"{popdown}.f.l"
+                    self.assertEqual(app.tk.call(listbox, "cget", "-background"), entry)
+                    self.assertEqual(app.tk.call(listbox, "cget", "-foreground"), ink)
+                    combo.destroy()
+                    self.assertGreaterEqual(ratio(ink, entry), 4.5)
             finally:
                 app.destroy()
 
