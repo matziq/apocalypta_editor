@@ -63,8 +63,8 @@ class DeleteTests(unittest.TestCase):
         self.assertEqual(planner.candidates["2000000001"].kind, "corpse")
         hard = {c.obj.name for c in planner.candidates.values() if c.hard}
         overridable = {c.obj.name for c in planner.candidates.values() if c.overridable}
-        self.assertEqual(hard, {"akms(Clone)9", "cigar(Clone)12"})
-        self.assertEqual(overridable, {"box(Clone)10", "ammo(Clone)11", "PipeRat(Clone)13"})
+        self.assertEqual(hard, {"akms(Clone)9"})
+        self.assertEqual(overridable, {"box(Clone)10", "ammo(Clone)11", "cigar(Clone)12", "PipeRat(Clone)13"})
         part = planner.candidates["6000000001"]
         self.assertEqual(part.root_ref, "5000000001")
         self.assertEqual({m.name for m in part.group.members}, {"box(Clone)10", "ammo(Clone)11"})
@@ -84,13 +84,14 @@ class DeleteTests(unittest.TestCase):
         original = json.loads(text)
         for key in ("Player", "ModLog", "bandage_1(Clone)8", "Rat_Dead(Clone)7"):
             self.assertEqual(data[key], original[key])
-        for ref in ("4000000001", "7000000001"):
-            with self.subTest(hard=ref), self.assertRaises(ValueError):
-                apply_deletes(text, [ref], overrides={ref})
+        with self.assertRaises(ValueError):
+            apply_deletes(text, ["4000000001"], overrides={"4000000001"})
+        with self.assertRaisesRegex(ValueError, "Inactive"):
+            apply_deletes(text, ["7000000001"])
         with self.assertRaisesRegex(ValueError, "other edits"):
             apply_deletes(text, ["5000000001"], overrides={"5000000001"}, edited={"6000000001"})
 
-    def test_player_car_and_hitched_trailer_are_hard_blocked(self):
+    def test_player_car_and_hitched_trailer_are_flagged_but_user_decides(self):
         import base64
         import struct
         from es3_modstate import _CAR_FIELDS, decode_patrols
@@ -125,24 +126,30 @@ class DeleteTests(unittest.TestCase):
         text = json.dumps(data, indent=1)
         planner = DeletePlanner(text)
         trailer, part = planner.candidates["8200000001"], planner.candidates["8400000001"]
-        self.assertIn("Hitched to your car Driven(Clone)22", trailer.hard)
-        self.assertEqual(part.hard, trailer.hard)
-        self.assertIn("car you last drove", planner.candidates["8300000001"].hard)
-        bike = planner.candidates["8100000001"]
-        self.assertIsNone(bike.hard)
-        self.assertIn("You have sat in this vehicle", bike.reason)
+        self.assertIsNone(trailer.hard)
+        self.assertIn("Likely yours: Hitched to your car Driven(Clone)22", trailer.reason)
+        self.assertIn("Attached to Trailer_Big(Clone)21", part.reason)
+        driven = planner.candidates["8300000001"]
+        self.assertIsNone(driven.hard)
+        self.assertIn("lastCar", driven.reason)
+        self.assertIn("You have sat in this vehicle", planner.candidates["8100000001"].reason)
         for ref in ("8200000001", "8300000001"):
-            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "Your vehicle"):
-                apply_deletes(text, [ref], overrides={ref})
-        self.assertIn("8100000001", text)
-        apply_deletes(text, ["8100000001"], overrides={"8100000001"})
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "yours"):
+                apply_deletes(text, [ref])
+        result = json.loads(apply_deletes(text, ["8200000001", "8300000001"],
+                                          overrides={"8200000001", "8300000001"}))
+        names = [o["name"] for o in result["newGOArray_Cars"]["value"]["array"]
+                 + result["newGOArray_Items"]["value"]["array"]]
+        self.assertFalse({"Trailer_Big(Clone)21", "armorplate(Clone)23", "Driven(Clone)22"} & set(names))
+        self.assertEqual(result["WildWasteland.Perks.Merchants.v1"], data["WildWasteland.Perks.Merchants.v1"])
         tree = parse(text)
         vehicles = {v.name: v.warnings for v in inspect_vehicles(tree, WorldTransforms(tree), [])}
         self.assertIn(NO_RECORD, vehicles["Trailer_Big(Clone)21"])
-        self.assertTrue(any(w.startswith("Yours: Hitched") for w in vehicles["Trailer_Big(Clone)21"]))
+        self.assertTrue(any(w.startswith("Likely yours: Hitched") for w in vehicles["Trailer_Big(Clone)21"]))
         data["Apocapatrol.Patrol"]["value"] = base64.b64encode(blob[:-3]).decode()
         broken = DeletePlanner(json.dumps(data, indent=1))
-        self.assertIn("could not be decoded", broken.candidates["8100000001"].hard)
+        self.assertIsNone(broken.candidates["8100000001"].hard)
+        self.assertIn("could not be decoded", broken.candidates["8100000001"].reason)
 
     def test_model_override_is_explicit_and_rechecked_on_save(self):
         text = save_text()

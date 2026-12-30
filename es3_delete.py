@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from es3_parser import Node, at, parse
-from es3_modstate import PATROL_KEY, read_mod_state
+from es3_modstate import MERCHANTS_KEY, PATROL_KEY, read_mod_state
 from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
@@ -232,6 +232,14 @@ class DeletePlanner:
                 return parent
             obj = parent
 
+    def _safe_name_spans(self, name: str) -> list[tuple[int, int]]:
+        """Mentions proven harmless when the object is gone (verified from WildWasteland.dll)."""
+        node = self.tree.props.get(MERCHANTS_KEY)
+        if (node is None or name != self.mods.last_car
+                or self.text.count(name, node.start, node.end) != 1):
+            return []
+        return [(node.start, node.end)]
+
     def _where(self, token: str, spans: list[tuple[int, int]]) -> str:
         keys = []
         for match in re.finditer(r"(?<!\d)" + re.escape(token) + r"(?!\d)", self.text):
@@ -260,11 +268,8 @@ class DeletePlanner:
         world = self.world
         if root.source == "record":
             block("Part of a vehicle saved only in its own record (such as the player's car); never deleted.")
-        for obj in members:
-            if obj.name in self.mods.owned:
-                block(f"Your vehicle{'' if obj is root else ' ' + obj.name}: {self.mods.owned[obj.name]}")
         if _value(at(root.object, "active")) is not True:
-            block("Inactive (hidden) objects are not deleted.")
+            soft.append("Inactive (hidden) object.")
         for obj in members:
             element = self.elements.get(id(obj))
             if obj.source != "array" or element is None:
@@ -283,7 +288,7 @@ class DeletePlanner:
                 if sale is not None:
                     amount = sale.implicit if sale.implicit is not None else at(sale, "value")
                     if amount is None or amount.kind != "number" or amount.value != 0:
-                        block(f"{obj.name} is a shop item.")
+                        soft.append(f"{obj.name} is a shop item (for sale).")
                 keys.append(obj.name)
                 spans.append((_member_span(self.text, obj.name, record), record.end))
         all_ids = set().union(*(self.defined[id(m)] | self.inner[id(m)] for m in members))
@@ -309,9 +314,10 @@ class DeletePlanner:
         if hard is None:
             for obj in members:
                 name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
-                plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in spans)
+                allowed = spans + self._safe_name_spans(obj.name)
+                plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in allowed)
                 if plain_out and len(name_pattern.findall(self.text)) - sum(
-                        len(name_pattern.findall(self.text, s, e)) for s, e in spans):
+                        len(name_pattern.findall(self.text, s, e)) for s, e in allowed):
                     block(f"{obj.name} is named by {self._where(obj.name, spans)}; removing that is not proven safe.")
                     break
                 if any(self.text.count(form) - sum(self.text.count(form, s, e) for s, e in spans)
@@ -328,8 +334,13 @@ class DeletePlanner:
         if mod_keys:
             soft.append(f"Removes {len(mod_keys)} mod setting key(s) that belong only to it "
                         "(light switches or hinge state).")
+        for obj in members:
+            if obj.name in self.mods.owned:
+                soft.append(f"Likely yours{'' if obj is root else ' (' + obj.name + ')'}: {self.mods.owned[obj.name]}")
+        if self.mods.last_car and any(m.name == self.mods.last_car for m in members):
+            soft.append("Wild Wasteland's merchant perk keeps its name (lastCar) and falls back to the nearest car.")
         if self.mods.patrol_unreadable and any(m.name in self.patrol_text for m in members):
-            block("Apocapatrol lists it, but its patrol data could not be decoded.")
+            soft.append("Apocapatrol lists it, but its patrol data could not be decoded.")
         if any(self.mods.entered(m.name) for m in members):
             soft.append("You have sat in this vehicle (Patrols marks it as the player's).")
         if self.patrol_text and any(m.name in self.patrol_text for m in members):

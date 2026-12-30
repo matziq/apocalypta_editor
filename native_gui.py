@@ -1042,6 +1042,14 @@ class EditorGUI(tk.Tk):
                                  from_=es3_delete.MIN_RADIUS, to=es3_delete.MAX_RADIUS)
         radius_box.pack(side="left", padx=5)
         ttk.Label(bar, text="units of the player (horizontal X/Z)").pack(side="left")
+        filter_var = tk.StringVar()
+        filter_bar = ttk.Frame(parent)
+        filter_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(filter_bar, text="Filter").pack(side="left")
+        filter_box = ttk.Entry(filter_bar, textvariable=filter_var, width=40)
+        filter_box.pack(side="left", padx=5)
+        ttk.Label(filter_bar, text="matches name, kind or status (not case-sensitive); Ctrl+A selects all shown rows",
+                  style="TaskMuted.TLabel").pack(side="left")
 
         def apply_radius(_event=None):
             try:
@@ -1063,20 +1071,28 @@ class EditorGUI(tk.Tk):
         radius_box.bind("<<Decrement>>", lambda _e: self.after_idle(apply_radius))
         tree = ttk.Treeview(parent, columns=("kind", "distance", "status"), show="tree headings",
                             selectmode="extended")
-        tree.heading("#0", text="Object")
-        tree.heading("kind", text="Kind")
-        tree.heading("distance", text="From player")
-        tree.heading("status", text="Status")
+        titles = {"#0": "Object", "kind": "Kind", "distance": "From player", "status": "Status"}
+        sort_state = {"column": "#0", "reverse": False}
+
+        def sort_by(column):
+            if sort_state["column"] == column:
+                sort_state["reverse"] = not sort_state["reverse"]
+            else:
+                sort_state.update(column=column, reverse=False)
+            refresh()
+
+        for column, title in titles.items():
+            tree.heading(column, text=title, command=lambda c=column: sort_by(c))
         tree.column("#0", width=280)
         tree.column("kind", width=80)
         tree.column("distance", width=100, anchor="e")
         tree.column("status", width=520)
-        tree.grid(row=1, column=0, sticky="nsew")
+        tree.grid(row=2, column=0, sticky="nsew")
         self.scaled_trees.append(tree)
         summary = tk.StringVar()
-        ttk.Label(parent, textvariable=summary, wraplength=950).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(parent, textvariable=summary, wraplength=950).grid(row=3, column=0, sticky="w", pady=(6, 0))
         actions = ttk.Frame(parent)
-        actions.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        actions.grid(row=4, column=0, sticky="w", pady=(6, 0))
         wanted = {"Corpses": {"corpse"}, "Items": {"item"}, "Vehicles": {"vehicle"},
                   "All": {"corpse", "item", "vehicle"}}
 
@@ -1087,9 +1103,12 @@ class EditorGUI(tk.Tk):
         def refresh():
             planner = self.model.delete_planner
             marked = self.model.staged_deletes()
+            selected = set(tree.selection())
             tree.delete(*tree.get_children())
+            needle = filter_var.get().strip().casefold()
             shown = 0
-            for ref, candidate in sorted(planner.candidates.items(), key=lambda kv: kv[1].obj.name):
+            rows = []
+            for ref, candidate in planner.candidates.items():
                 if candidate.kind not in wanted[kind_var.get()]:
                     continue
                 is_marked = self.model.marked_for_deletion(ref)
@@ -1105,15 +1124,29 @@ class EditorGUI(tk.Tk):
                     status = f"Protected (select it to override): {candidate.reason}"
                 else:
                     status = "Can delete"
-                tree.insert("", "end", iid=ref, text=candidate.obj.name,
-                            values=(candidate.kind, distance(candidate.obj), status))
+                if needle and needle not in f"{candidate.obj.name}\n{candidate.kind}\n{status}".casefold():
+                    continue
+                rows.append((ref, candidate.obj.name, candidate.kind,
+                             self.model.delete_planner.distance(candidate.obj), status))
+            column, reverse = sort_state["column"], sort_state["reverse"]
+            index = {"#0": 1, "kind": 2, "distance": 3, "status": 4}[column]
+            known = [r for r in rows if r[index] is not None]
+            known.sort(key=lambda r: (r[index] if index == 3 else str(r[index]).casefold(), r[1].casefold()),
+                       reverse=reverse)
+            for ref, name, kind, units, status in known + [r for r in rows if r[index] is None]:
+                tree.insert("", "end", iid=ref, text=name,
+                            values=(kind, "" if units is None else f"{units:.0f}", status))
                 shown += 1
+            for col, title in titles.items():
+                tree.heading(col, text=title + ((" \u25bc" if reverse else " \u25b2") if col == column else ""))
+            tree.selection_set([ref for ref in selected if tree.exists(ref)])
             deletable = sum(1 for c in planner.candidates.values() if not c.reason)
             where = ("The saved player position is unresolved, so nothing can be deleted. " if planner.player is None
                      else f"Objects within {planner.radius:g} units (horizontal X/Z) of the player are protected. ")
             overridable = sum(1 for c in planner.candidates.values() if c.overridable)
             summary.set(f"{shown} shown. {deletable} objects can be deleted; {overridable} protected objects can be "
-                        f"deleted only by selecting them (with a warning); {len(marked)} marked. " + where +
+                        f"deleted by selecting them (Ctrl/Shift-click or Ctrl+A, with a warning); {len(marked)} marked. "
+                        + where +
                         "Vehicles and attached parts are deleted as a whole group. Marked objects are removed "
                         "only when you save; Blocked objects are never deleted.")
 
@@ -1123,27 +1156,22 @@ class EditorGUI(tk.Tk):
                       if ref in planner.candidates and not self.model.marked_for_deletion(ref)]
             free = [c for c in chosen if not c.reason]
             override = list({c.root_ref: c for c in chosen if c.overridable}.values()) if allow_override else []
-            skipped = sorted(c.obj.name for c in chosen if c.reason and not (allow_override and c.overridable))
+            blocked = sorted({f"{c.obj.name}: {c.hard}" for c in chosen if c.hard})
+            skipped = sorted(c.obj.name for c in chosen if c.overridable and not allow_override)
             if not free and not override:
-                self.error("Nothing to delete", "Select objects whose status is \"Can delete\" or, one by one, "
-                           "\"Protected\" objects you want to override. Blocked objects are never deleted.")
+                self.error("Nothing to delete", "None of the selected objects can be deleted."
+                           + ("\n\nBlocked (deleting would break the save):\n" + "\n".join(blocked[:10])
+                              if blocked else "")
+                           + ("\n\nProtected objects are deleted only when you select them and choose "
+                              "Delete selected..." if skipped else ""))
                 return
-            marked, refused = 0, []
+            names = sorted(c.obj.name for c in free)
+            text = ""
             if free:
-                names = sorted(c.obj.name for c in free)
-                preview = "\n".join(names[:25]) + (f"\n...and {len(names) - 25} more" if len(names) > 25 else "")
-                if skipped:
-                    preview += (f"\n\nSkipped (protected or blocked, kept): {len(skipped)}\n"
-                                + "\n".join(skipped[:10]) + ("\n..." if len(skipped) > 10 else ""))
-                if messagebox.askyesno(
-                        "Delete from world",
-                        f"Mark {len(free)} object(s) for deletion?\n\n{preview}\n\n"
-                        "They are removed from the save at the next save or autosave (a verified backup is made "
-                        "first). This cannot be undone in the game; restore the backup to bring them back.",
-                        parent=self, default="no"):
-                    done, why = self.model.stage_deletes([c.obj.ref for c in free])
-                    marked, refused = marked + done, refused + why
+                text += (f"{len(free)} unprotected object(s):\n" + "\n".join(names[:15])
+                         + (f"\n...and {len(names) - 15} more" if len(names) > 15 else "") + "\n\n")
             if override:
+                rows = sum(1 for c in chosen if c.overridable)
                 lines = []
                 for candidate in override[:12]:
                     group = candidate.group
@@ -1154,19 +1182,32 @@ class EditorGUI(tk.Tk):
                                     + (" ..." if len(others) > 6 else "") if others else ""))
                 if len(override) > 12:
                     lines.append(f"...and {len(override) - 12} more group(s)")
-                if messagebox.askyesno(
-                        "Delete PROTECTED objects?",
-                        "WARNING: these objects are protected. Delete them anyway?\n\n" + "\n".join(lines) +
-                        "\n\nRisks: the game or a mod may respawn or mishandle what is left, a vehicle and "
-                        "everything on it is lost for good, and the save could fail to load. Each whole group is "
-                        "removed so nothing is left orphaned. A verified backup is made before saving; restore it "
-                        "if anything goes wrong. Not verified in game.",
-                        icon="warning", parent=self, default="no"):
-                    done, why = self.model.stage_deletes([c.obj.ref for c in override], override=True)
-                    marked, refused = marked + done, refused + why
-            if marked or refused:
-                self.status_var.set(f"Marked {marked} object group(s) for deletion. Save to apply; close the game "
-                                    "first." + (f" {len(refused)} refused." if refused else ""))
+                text += (f"WARNING: {rows} selected row(s) are PROTECTED ({len(override)} group(s)):\n"
+                         + "\n".join(lines) + "\n\n")
+            if blocked:
+                text += (f"Skipped, blocked because deleting would break the save ({len(blocked)}):\n"
+                         + "\n".join(blocked[:8]) + ("\n..." if len(blocked) > 8 else "") + "\n\n")
+            if skipped:
+                text += f"Skipped protected objects (select them to override): {len(skipped)}\n\n"
+            risks = ("Risks for protected objects: the game or a mod may respawn or mishandle what is left, a vehicle "
+                     "and everything on it is lost for good, and the save could fail to load. Each whole group is "
+                     "removed so nothing is left orphaned. " if override else "")
+            if not messagebox.askyesno(
+                    "Delete PROTECTED objects?" if override else "Delete from world",
+                    text + risks + "Objects are removed at the next save or autosave after a verified backup; "
+                    "restore the backup to bring them back. Not verified in game.",
+                    icon="warning" if override else "question", parent=self, default="no"):
+                return
+            marked, refused = 0, []
+            if free:
+                done, why = self.model.stage_deletes([c.obj.ref for c in free])
+                marked, refused = marked + done, refused + why
+            if override:
+                done, why = self.model.stage_deletes([c.obj.ref for c in override], override=True)
+                marked, refused = marked + done, refused + why
+            self.status_var.set(f"Marked {marked} object group(s) for deletion. Save to apply; close the game first."
+                                + (f" {len(refused)} refused." if refused else "")
+                                + (f" {len(blocked)} blocked." if blocked else ""))
             if marked:
                 self.schedule_autosave()
             refresh()
@@ -1188,7 +1229,16 @@ class EditorGUI(tk.Tk):
             ttk.Label(actions, text=es3_delete.CLEANUP_DISABLED_REASON, wraplength=700,
                       style="TaskMuted.TLabel").pack(side="left", padx=10)
         kinds.bind("<<ComboboxSelected>>", lambda _e: refresh())
-        parent.rowconfigure(1, weight=1)
+        filter_var.trace_add("write", lambda *_: refresh())
+
+        def select_all(_event=None):
+            tree.selection_set(tree.get_children())
+            return "break"
+
+        tree.bind("<Control-a>", select_all)
+        self._cleanup_select_all = select_all
+        tree.bind("<Control-A>", select_all)
+        parent.rowconfigure(2, weight=1)
         refresh()
 
     def _move_near_player(self, item, *, reopen):

@@ -49,7 +49,7 @@ def inspect_vehicles(tree: Node, world: WorldTransforms, items: list[Item]) -> l
                           car.name, car.ref)
         vehicles.append(vehicle)
         if car.name in mods.owned:
-            vehicle.warnings.append(f"Yours: {mods.owned[car.name]} Protected from World Cleanup.")
+            vehicle.warnings.append(f"Likely yours: {mods.owned[car.name]}")
         record = at(tree, car.name)
         data = at(record, "value", "objs") if _value(at(record, "__type")) == WRAPPER else None
         owner = at(data, "owner")
