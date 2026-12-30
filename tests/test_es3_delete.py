@@ -55,7 +55,7 @@ class DeleteTests(unittest.TestCase):
         reasons = {c.obj.name: c.reason for c in planner.candidates.values()}
         self.assertIsNone(reasons["Rat_Dead(Clone)7"])
         self.assertIsNone(reasons["bandage_1(Clone)8"])
-        self.assertIn("named by ModLog", reasons["akms(Clone)9"])
+        self.assertIn("leave ModLog naming a missing object", reasons["akms(Clone)9"])
         self.assertIn("1 attached part(s)", reasons["box(Clone)10"])
         self.assertIn("Attached to box(Clone)10", reasons["ammo(Clone)11"])
         self.assertIn("Inactive", reasons["cigar(Clone)12"])
@@ -190,7 +190,7 @@ class DeleteTests(unittest.TestCase):
         data["Apocapocket.Slots"] = {"__type": "string", "value": json.dumps({"version": 3, "entries": [
             "4|Weapon|0|9|0|0|0|0|0|0|1|1|424.0|-10.5|489.7|bandage_1%28Clone%298"]})}
         planner = DeletePlanner(json.dumps(data, indent=1))
-        self.assertIn("encoded name", planner.reason("3000000001"))
+        self.assertIn("Apocapocket quick slot", planner.reason("3000000001"))
         self.assertIsNone(planner.reason("2000000001"))
 
     def test_delete_every_array_member_and_refusals_write_nothing(self):
@@ -287,6 +287,10 @@ class RecordOnlyVehicleTests(unittest.TestCase):
             "Vulture(Clone)1922": {"__type": WRAPPER, "value": {"objs": {
                 "Liquid": {"__type": "float", "value": 10}, "LiquidCapacity": {"__type": "float", "value": 61},
                 "owner": car, **hinges}}},
+            "radiator_small(Clone)77": {"__type": WRAPPER, "value": {"objs": {
+                "owner": obj("radiator_small(Clone)77", "9300000001", "9300000002",
+                             parent=hinges["hinge_radiator"]["transformID"])}}},
+            "WildWasteland.LightSwitches.9000000001": {"__type": "bool", "value": True},
             "newGOArray_Items": {"__type": WRAPPER, "value": {"array": [engine]}},
             "newGOArray_Cars": {"__type": WRAPPER, "value": {"array": []}},
             "weaponsAmmoInGun": {"__type": WRAPPER, "value": {"objs": {"akms": {"__type": "int", "value": 3}}}},
@@ -298,8 +302,17 @@ class RecordOnlyVehicleTests(unittest.TestCase):
         self.assertEqual(vehicle.fields, [])
         self.assertIn("read-only", " ".join(vehicle.warnings))
         self.assertFalse([f for f in document.fields if f.id.startswith("vehicle:9000000001:")])
-        self.assertIn("This object is not in the saved object lists.",
-                      DeletePlanner(text).reason("9000000001"))
+        candidate = DeletePlanner(text).candidates["9000000001"]
+        self.assertIsNone(candidate.hard)
+        self.assertIn("Saved only in its own record", candidate.reason)
+        self.assertIn("radiator_small(Clone)77", candidate.reason)
+        with self.assertRaisesRegex(ValueError, "Saved only in its own record"):
+            apply_deletes(text, ["9000000001"])
+        with patch("es3_delete.CLEANUP_WRITES_ENABLED", True):
+            result = json.loads(apply_deletes(text, ["9000000001"], overrides={"9000000001"}))
+        self.assertEqual(set(result), {"Player", "newGOArray_Items", "newGOArray_Cars", "weaponsAmmoInGun"})
+        self.assertEqual(result["newGOArray_Items"]["value"]["array"], [])
+        self.assertEqual(result["weaponsAmmoInGun"], json.loads(text)["weaponsAmmoInGun"])
         renamed = text.replace('"name": "Vulture(Clone)1922"', '"name": "Other(Clone)1"', 1)
         self.assertEqual(WorldTransforms(parse(renamed)).cars, [])
 

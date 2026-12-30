@@ -28,6 +28,7 @@ DEFAULT_RADIUS = 100.0
 MIN_RADIUS = 25.0
 MAX_RADIUS = 5000.0
 ARRAYS = ("newGOArray_Items", "newGOArray_Cars")
+RECORD_ONLY = "record"  # vehicle saved only as the owner of its own keyed record
 _ID = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 _PARENT = re.compile(r'"parent"\s*:\s*\{\s*"_ES3Ref"\s*:\s*"(\d+)"\s*\}')
 
@@ -48,7 +49,7 @@ def _value(node: Node | None):
 
 def kind_of(obj: SavedObject, array: str) -> str:
     base = re.sub(r"\(Clone\)\d*$", "", obj.name)
-    if array == "newGOArray_Cars":
+    if array in ("newGOArray_Cars", RECORD_ONLY):
         return "vehicle"
     return "corpse" if base.endswith("_Dead") else "item"
 
@@ -147,7 +148,9 @@ class DeletePlanner:
         for array in ARRAYS:
             node = at(self.tree, array, "value", "array")
             for obj in (world.items if array == ARRAYS[0] else world.cars):
-                if obj.source == "array":
+                if obj.source == "record":
+                    self.array_of[id(obj)] = RECORD_ONLY
+                elif obj.source == "array":
                     self.array_of[id(obj)] = array
                     if node is not None and obj.index < len(node.items):
                         self.elements[id(obj)] = node.items[obj.index]
@@ -168,6 +171,24 @@ class DeletePlanner:
             for i in ids | self.inner[id(obj)]:
                 owners.setdefault(i, set()).add(id(obj))
         self.owners = owners
+        # Records of parts that exist only as their own keyed record (no list entry), parented to a
+        # Transform inside another saved object, such as an engine on a record-only car's hinge.
+        names = {obj.name for obj in self.objects}
+        self.record_parts: list[tuple[str, Node, str, set[str], set[str]]] = []
+        for key, record in self.tree.props.items():
+            if key in names or _value(at(record, "__type")) != RECORD_WRAPPER:
+                continue
+            owner = at(record, "value", "objs", "owner")
+            if owner is None or _value(at(owner, "__type")) != "GameObject":
+                continue
+            components = at(owner, "components")
+            first = components.items[0] if components is not None and components.kind == "array" and components.items else None
+            parent = _value(at(first, "parent", "_ES3Ref"))
+            if _value(at(first, "__type")) != "Transform" or not isinstance(parent, str):
+                continue
+            part_ids: set[str] = set()
+            _defined_ids(record, part_ids)
+            self.record_parts.append((key, record, parent, part_ids, _prefab_refs(owner)))
         self.by_id = {id(obj): obj for obj in self.objects}
         player = at(self.tree, "Player", "value", "objs", "Player")
         self.player_ids: set[str] = set(world.player_parent_refs) | set(world.known_slots)
@@ -192,7 +213,7 @@ class DeletePlanner:
         self._groups: dict[int, Group] = {}
         self.candidates: dict[str, Candidate] = {}
         for obj in self.objects:
-            if obj.source != "array" or not isinstance(obj.ref, str) or obj.ref in self.candidates:
+            if obj.source not in ("array", "record") or not isinstance(obj.ref, str) or obj.ref in self.candidates:
                 continue
             self.candidates[obj.ref] = self._judge(obj)
 
@@ -267,22 +288,27 @@ class DeletePlanner:
 
         world = self.world
         if root.source == "record":
-            block("Part of a vehicle saved only in its own record (such as the player's car); never deleted.")
+            soft.append("Saved only in its own record, not in the game's vehicle list, so the game does not place "
+                        "it in the world (the Vulture saved this way was gone in game). Deleting removes that "
+                        "leftover record and anything attached to it.")
         if _value(at(root.object, "active")) is not True:
             soft.append("Inactive (hidden) object.")
         for obj in members:
             element = self.elements.get(id(obj))
-            if obj.source != "array" or element is None:
-                block(f"{obj.name}: its saved entry could not be located.")
+            if obj.source == "record" and obj is root:
+                element = None
+            elif obj.source != "array" or element is None:
+                block(f"Deleting this could damage the save: the saved entry of {obj.name} could not be located.")
                 continue
             if (not isinstance(obj.ref, str) or world.ref_counts[obj.ref] != 1
                     or not isinstance(obj.transform_id, str)
                     or world.transforms.get(obj.transform_id) is not obj.transform):
-                block(f"{obj.name}: its saved identity is not unique.")
-            spans.append((element.start, element.end))
+                block(f"Deleting this could remove the wrong object: {obj.name} shares its saved identity with another object.")
+            if element is not None:
+                spans.append((element.start, element.end))
             record, own = self.records[id(obj)]
             if not own:
-                block(f"{obj.name}: a saved record with its name does not belong to it.")
+                block(f"Deleting this could remove another object's data: a saved record named {obj.name} does not belong to it.")
             elif record is not None:
                 sale = at(record, "value", "objs", "ForBuyInt")
                 if sale is not None:
@@ -292,25 +318,44 @@ class DeletePlanner:
                 keys.append(obj.name)
                 spans.append((_member_span(self.text, obj.name, record), record.end))
         all_ids = set().union(*(self.defined[id(m)] | self.inner[id(m)] for m in members))
+        part_ids: set[str] = set()
+        part_inner: set[str] = set()
+        part_keys: list[str] = []
+        pending = list(self.record_parts)
+        while True:
+            found = [part for part in pending
+                     if (part[2] in all_ids and self.owners.get(part[2], set()) <= member_ids)
+                     or part[2] in part_ids or part[2] in part_inner]
+            if not found:
+                break
+            for part in found:
+                pending.remove(part)
+                key, record, _parent, ids, inner_ids = part
+                part_inner |= inner_ids
+                part_keys.append(key)
+                keys.append(key)
+                spans.append((_member_span(self.text, key, record), record.end))
+                part_ids |= ids
+        all_ids |= part_ids
         for key, value in self.tree.props.items():
             match = _OWNED_KEY.fullmatch(key)
             if match and match.group(1) in all_ids and self.owners.get(match.group(1), set()) <= member_ids:
                 keys.append(key)
                 spans.append((_member_span(self.text, key, value), value.end))
         if self.player_parent in all_ids:
-            block("The saved player is inside this object.")
+            block("Deleting this would break your character: the saved player is inside this object.")
         if hard is None:
-            ids = set().union(*(self.defined[id(m)] for m in members))
+            ids = set().union(*(self.defined[id(m)] for m in members)) | part_ids
             within = Counter(i for s, e in spans for i in _ID.findall(self.text, s, e))
             for i in sorted(ids):
                 if _ID.fullmatch(i) and self.id_counts[i] - within[i]:
-                    block(f"Still referenced by {self._where(i, spans)}; removing that reference is not proven safe.")
+                    block(f"Deleting this would leave {self._where(i, spans)} pointing at a missing object.")
                     break
         if hard is None:
             inside = Counter(m for s, e in spans for m in _PARENT.findall(self.text, s, e))
             inner = set().union(*(self.inner[id(m)] for m in members))
             if any(self.parent_counts[i] - inside[i] for i in inner):
-                block("Other objects are attached through a reference it shares with other objects.")
+                block("Deleting this would leave other objects attached to nothing: they hang on a reference it shares with other objects.")
         if hard is None:
             for obj in members:
                 name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
@@ -318,18 +363,21 @@ class DeletePlanner:
                 plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in allowed)
                 if plain_out and len(name_pattern.findall(self.text)) - sum(
                         len(name_pattern.findall(self.text, s, e)) for s, e in allowed):
-                    block(f"{obj.name} is named by {self._where(obj.name, spans)}; removing that is not proven safe.")
+                    block(f"Deleting this would leave {self._where(obj.name, spans)} naming a missing object ({obj.name}).")
                     break
                 if any(self.text.count(form) - sum(self.text.count(form, s, e) for s, e in spans)
                        for form in _encoded_names(obj.name)):
-                    block(f"{obj.name} is in an Apocapocket quick slot or other mod list (encoded name).")
+                    block(f"Deleting this would break your Apocapocket quick slot or another mod list that names {obj.name}.")
                     break
-        if self.array_of.get(id(root)) == "newGOArray_Cars":
+        if self.array_of.get(id(root)) in ("newGOArray_Cars", RECORD_ONLY):
             if self.player_in_car:
-                block("The saved player may be in a vehicle (PlayerInCar is not 0).")
+                block("Deleting this could delete the car you are sitting in: the save says you are in a vehicle (PlayerInCar is not 0).")
             soft.append("It is a vehicle.")
         if len(members) > 1:
             soft.append(f"{len(members) - 1} attached part(s) are deleted with it.")
+        if part_keys:
+            soft.append(f"Also removes {len(part_keys)} leftover part record(s) with no world object: "
+                        + ", ".join(part_keys[:4]) + (" ..." if len(part_keys) > 4 else "") + ".")
         mod_keys = [k for k in keys if _OWNED_KEY.fullmatch(k)]
         if mod_keys:
             soft.append(f"Removes {len(mod_keys)} mod setting key(s) that belong only to it "
@@ -347,7 +395,7 @@ class DeletePlanner:
             soft.append("Apocapatrol lists it as a patrol car; the mod logs \"not found\" and retires it.")
         distance = self.distance(root)
         if distance is None:
-            block("The saved player position or this object's position cannot be resolved.")
+            block("Deleting this could remove something right next to you: the player's or this object's saved position cannot be read.")
         elif distance < self.radius:
             soft.append(f"Within {self.radius:g} units of the player horizontally ({distance:.0f}).")
         group = Group(root, tuple(members), tuple(dict.fromkeys(keys)), hard, tuple(soft))
@@ -359,10 +407,10 @@ class DeletePlanner:
         kind = kind_of(obj, array)
         root = self._root(obj)
         if root == PLAYER:
-            hard = "Carried, equipped or stored by the player."
+            hard = "Deleting this would break your inventory: it is carried, equipped or stored by your character."
             return Candidate(obj, array, kind, hard, hard=hard)
         if root == AMBIGUOUS:
-            hard = "Attached to something that cannot be uniquely identified."
+            hard = "Deleting this could break whatever it is attached to: that parent cannot be uniquely identified."
             return Candidate(obj, array, kind, hard, hard=hard)
         group = self._group(root)
         soft = group.soft

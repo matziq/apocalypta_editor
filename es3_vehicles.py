@@ -12,8 +12,8 @@ from es3_parser import Node, at
 from es3_scalars import Scalar, WRAPPER
 from es3_world import WorldTransforms
 
-RECORD_ONLY_READONLY = ("Saved only in its own record (not in the vehicle list). Shown read-only: "
-                        "how the game restores this vehicle is not yet proven.")
+RECORD_ONLY_READONLY = ("Saved only in its own record (not in the vehicle list), so the game does not place it "
+                        "in the world; read-only. World Cleanup can delete this leftover record.")
 
 NO_RECORD = ("No separate record is saved for this vehicle (only its world entry), "
              "so it has no fuel or condition values to edit.")
