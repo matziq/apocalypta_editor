@@ -55,12 +55,56 @@ class DeleteTests(unittest.TestCase):
         reasons = {c.obj.name: c.reason for c in planner.candidates.values()}
         self.assertIsNone(reasons["Rat_Dead(Clone)7"])
         self.assertIsNone(reasons["bandage_1(Clone)8"])
-        self.assertIn("mentions this object by name", reasons["akms(Clone)9"])
-        self.assertIn("attached to this object", reasons["box(Clone)10"])
-        self.assertIn("Attached", reasons["ammo(Clone)11"])
+        self.assertIn("named by ModLog", reasons["akms(Clone)9"])
+        self.assertIn("1 attached part(s)", reasons["box(Clone)10"])
+        self.assertIn("Attached to box(Clone)10", reasons["ammo(Clone)11"])
         self.assertIn("Inactive", reasons["cigar(Clone)12"])
-        self.assertIn("refers to this object", reasons["PipeRat(Clone)13"])
+        self.assertIn("vehicle", reasons["PipeRat(Clone)13"])
         self.assertEqual(planner.candidates["2000000001"].kind, "corpse")
+        hard = {c.obj.name for c in planner.candidates.values() if c.hard}
+        overridable = {c.obj.name for c in planner.candidates.values() if c.overridable}
+        self.assertEqual(hard, {"akms(Clone)9", "cigar(Clone)12"})
+        self.assertEqual(overridable, {"box(Clone)10", "ammo(Clone)11", "PipeRat(Clone)13"})
+        part = planner.candidates["6000000001"]
+        self.assertEqual(part.root_ref, "5000000001")
+        self.assertEqual({m.name for m in part.group.members}, {"box(Clone)10", "ammo(Clone)11"})
+        self.assertIn("WildWasteland.LightSwitches.8000000001", planner.candidates["8000000001"].group.keys)
+
+    def test_override_deletes_whole_group_and_owned_mod_key_only(self):
+        text = save_text()
+        for ref in ("6000000001", "8000000001"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "attached|vehicle"):
+                apply_deletes(text, [DeletePlanner(text).candidates[ref].root_ref])
+        result = apply_deletes(text, ["5000000001", "8000000001"], overrides={"5000000001", "8000000001"})
+        data = json.loads(result)
+        names = [o["name"] for o in data["newGOArray_Items"]["value"]["array"]]
+        self.assertEqual(names, ["Rat_Dead(Clone)7", "bandage_1(Clone)8", "akms(Clone)9", "cigar(Clone)12"])
+        self.assertEqual(data["newGOArray_Cars"]["value"]["array"], [])
+        self.assertNotIn("WildWasteland.LightSwitches.8000000001", data)
+        original = json.loads(text)
+        for key in ("Player", "ModLog", "bandage_1(Clone)8", "Rat_Dead(Clone)7"):
+            self.assertEqual(data[key], original[key])
+        for ref in ("4000000001", "7000000001"):
+            with self.subTest(hard=ref), self.assertRaises(ValueError):
+                apply_deletes(text, [ref], overrides={ref})
+        with self.assertRaisesRegex(ValueError, "other edits"):
+            apply_deletes(text, ["5000000001"], overrides={"5000000001"}, edited={"6000000001"})
+
+    def test_model_override_is_explicit_and_rechecked_on_save(self):
+        text = save_text()
+        model = EditorModel(text.encode())
+        self.assertEqual(model.stage_deletes(["6000000001"])[0], 0)
+        marked, refused = model.stage_deletes(["6000000001", "4000000001"], override=True)
+        self.assertEqual((marked, len(refused)), (1, 1))
+        self.assertEqual(model.changes(), {DELETE_PREFIX + "5000000001": "override"})
+        self.assertTrue(model.marked_for_deletion("6000000001"))
+        result = serialize_document(text, model.changes())
+        self.assertNotIn("box(Clone)10", result)
+        self.assertNotIn("ammo(Clone)11", result)
+        with self.assertRaisesRegex(ValueError, "attached"):
+            serialize_document(text, {DELETE_PREFIX + "5000000001": True})
+        model.unstage_deletes(["6000000001"])
+        self.assertEqual(model.changes(), {})
 
     def test_delete_removes_entry_and_own_record_only(self):
         text = save_text()

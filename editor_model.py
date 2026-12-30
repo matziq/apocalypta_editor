@@ -44,41 +44,72 @@ class EditorModel:
             raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.delete_radius = radius
         self._delete_planner = None
-        self.unstage_deletes([ref for ref in self.staged_deletes() if self.delete_planner.reason(ref)])
+        planner = self.delete_planner
+        dropped = []
+        for ref in self.staged_deletes():
+            candidate = planner.candidates.get(ref)
+            overridden = self.drafts.get(f"delete:{ref}") == "override"
+            if candidate is None or candidate.hard or (candidate.soft and not overridden):
+                dropped.append(ref)
+        self.unstage_deletes(dropped)
 
-    def stage_deletes(self, refs) -> tuple[int, list[str]]:
-        """Mark existing world objects for deletion; return (marked, refusals)."""
+    def stage_deletes(self, refs, override: bool = False) -> tuple[int, list[str]]:
+        """Mark world objects (with their attached group) for deletion; return (marked, refusals).
+
+        override=True knowingly accepts overridable protections (radius, vehicle, attached parts,
+        owned mod keys); hard blocks are always refused. The approval is stored per group root and
+        re-checked when saving.
+        """
         import es3_delete
         from es3_delete import DELETE_PREFIX
         if not es3_delete.CLEANUP_WRITES_ENABLED:
             return 0, [es3_delete.CLEANUP_DISABLED_REASON]
-        marked, refused = 0, []
+        marked, refused, done = 0, [], set()
         for ref in refs:
             candidate = self.delete_planner.candidates.get(ref)
-            reason = self.delete_planner.reason(ref)
             name = candidate.obj.name if candidate else ref
-            edited = any(key.startswith((f"item:{ref}:", f"vehicle:{ref}:", f"move:{ref}"))
-                         for key in self.drafts)
-            if reason or edited:
-                refused.append(f"{name}: {reason or 'reset its other edits first.'}")
+            if candidate is None or candidate.hard or candidate.group is None:
+                refused.append(f"{name}: {self.delete_planner.reason(ref)}")
                 continue
-            identifier = DELETE_PREFIX + ref
+            if candidate.soft and not override:
+                refused.append(f"{name}: {candidate.reason}")
+                continue
+            root = candidate.root_ref
+            if root in done or self.drafts.get(DELETE_PREFIX + root) in (True, "override"):
+                continue
+            member_refs = {m.ref for m in candidate.group.members}
+            edited = any(key.startswith((f"item:{r}:", f"vehicle:{r}:", f"move:{r}"))
+                         for key in self.drafts for r in member_refs)
+            if edited:
+                refused.append(f"{name}: reset its other edits first.")
+                continue
+            identifier = DELETE_PREFIX + root
             self.by_id[identifier] = {
-                "id": identifier, "type": "delete", "label": f"Delete {name}", "value": False,
-                "help": "Removes this object from the world when the save is written."}
-            self.drafts[identifier] = True
+                "id": identifier, "type": "delete", "label": f"Delete {candidate.group.root.name}",
+                "value": False, "help": "Removes this object and its attached parts when the save is written."}
+            self.drafts[identifier] = "override" if candidate.soft else True
+            done.add(root)
             marked += 1
         return marked, refused
 
     def unstage_deletes(self, refs) -> None:
         from es3_delete import DELETE_PREFIX
+        planner = self.delete_planner
         for ref in refs:
-            self.drafts.pop(DELETE_PREFIX + ref, None)
+            candidate = planner.candidates.get(ref)
+            for key in {ref, candidate.root_ref if candidate else ref}:
+                self.drafts.pop(DELETE_PREFIX + str(key), None)
 
     def staged_deletes(self) -> set[str]:
+        """Group root references marked for deletion."""
         from es3_delete import DELETE_PREFIX
         return {key.removeprefix(DELETE_PREFIX) for key, value in self.drafts.items()
-                if key.startswith(DELETE_PREFIX) and value is True}
+                if key.startswith(DELETE_PREFIX) and value in (True, "override")}
+
+    def marked_for_deletion(self, ref: str) -> bool:
+        """Whether this object is deleted at save (itself or as part of a marked group)."""
+        candidate = self.delete_planner.candidates.get(ref)
+        return candidate is not None and candidate.root_ref in self.staged_deletes()
 
     @property
     def move_planner(self):

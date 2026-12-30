@@ -1092,44 +1092,83 @@ class EditorGUI(tk.Tk):
             for ref, candidate in sorted(planner.candidates.items(), key=lambda kv: kv[1].obj.name):
                 if candidate.kind not in wanted[kind_var.get()]:
                     continue
-                if candidate.reason and not protected_var.get():
+                is_marked = self.model.marked_for_deletion(ref)
+                if candidate.reason and not protected_var.get() and not is_marked:
                     continue
-                status = ("Marked for deletion" if ref in marked
-                          else f"Protected: {candidate.reason}" if candidate.reason else "Can delete")
+                if is_marked:
+                    status = ("Marked for deletion (protection overridden)"
+                              if self.model.drafts.get(f"delete:{candidate.root_ref}") == "override"
+                              else "Marked for deletion")
+                elif candidate.hard:
+                    status = f"Blocked: {candidate.hard}"
+                elif candidate.reason:
+                    status = f"Protected (select it to override): {candidate.reason}"
+                else:
+                    status = "Can delete"
                 tree.insert("", "end", iid=ref, text=candidate.obj.name,
                             values=(candidate.kind, distance(candidate.obj), status))
                 shown += 1
             deletable = sum(1 for c in planner.candidates.values() if not c.reason)
             where = ("The saved player position is unresolved, so nothing can be deleted. " if planner.player is None
                      else f"Objects within {planner.radius:g} units (horizontal X/Z) of the player are protected. ")
-            summary.set(f"{shown} shown. {deletable} objects can be deleted; {len(marked)} marked. " + where +
-                        "Marked objects are removed only when you save. The game treats them as destroyed; "
-                        "nothing else in the save changes.")
+            overridable = sum(1 for c in planner.candidates.values() if c.overridable)
+            summary.set(f"{shown} shown. {deletable} objects can be deleted; {overridable} protected objects can be "
+                        f"deleted only by selecting them (with a warning); {len(marked)} marked. " + where +
+                        "Vehicles and attached parts are deleted as a whole group. Marked objects are removed "
+                        "only when you save; Blocked objects are never deleted.")
 
-        def mark(refs):
+        def mark(refs, allow_override):
             planner = self.model.delete_planner
-            protected = sorted(planner.candidates[ref].obj.name for ref in refs
-                               if ref in planner.candidates and planner.reason(ref))
-            refs = [ref for ref in refs if not planner.reason(ref) and ref not in self.model.staged_deletes()]
-            if not refs:
-                self.error("Nothing to delete", "Select objects whose status is \"Can delete\".")
+            chosen = [planner.candidates[ref] for ref in refs
+                      if ref in planner.candidates and not self.model.marked_for_deletion(ref)]
+            free = [c for c in chosen if not c.reason]
+            override = list({c.root_ref: c for c in chosen if c.overridable}.values()) if allow_override else []
+            skipped = sorted(c.obj.name for c in chosen if c.reason and not (allow_override and c.overridable))
+            if not free and not override:
+                self.error("Nothing to delete", "Select objects whose status is \"Can delete\" or, one by one, "
+                           "\"Protected\" objects you want to override. Blocked objects are never deleted.")
                 return
-            names = sorted(planner.candidates[ref].obj.name for ref in refs)
-            preview = "\n".join(names[:25]) + (f"\n...and {len(names) - 25} more" if len(names) > 25 else "")
-            if protected:
-                preview += (f"\n\nSkipped (protected, kept): {len(protected)}\n"
-                            + "\n".join(protected[:10]) + ("\n..." if len(protected) > 10 else ""))
-            if not messagebox.askyesno(
-                    "Delete from world",
-                    f"Mark {len(refs)} object(s) for deletion?\n\n{preview}\n\n"
-                    "They are removed from the save at the next save or autosave (a verified backup is made first). "
-                    "This cannot be undone in the game; restore the backup to bring them back.",
-                    parent=self, default="no"):
-                return
-            marked, refused = self.model.stage_deletes(refs)
-            self.status_var.set(f"Marked {marked} object(s) for deletion. Save to apply; close the game first."
-                                + (f" {len(refused)} refused." if refused else ""))
-            self.schedule_autosave()
+            marked, refused = 0, []
+            if free:
+                names = sorted(c.obj.name for c in free)
+                preview = "\n".join(names[:25]) + (f"\n...and {len(names) - 25} more" if len(names) > 25 else "")
+                if skipped:
+                    preview += (f"\n\nSkipped (protected or blocked, kept): {len(skipped)}\n"
+                                + "\n".join(skipped[:10]) + ("\n..." if len(skipped) > 10 else ""))
+                if messagebox.askyesno(
+                        "Delete from world",
+                        f"Mark {len(free)} object(s) for deletion?\n\n{preview}\n\n"
+                        "They are removed from the save at the next save or autosave (a verified backup is made "
+                        "first). This cannot be undone in the game; restore the backup to bring them back.",
+                        parent=self, default="no"):
+                    done, why = self.model.stage_deletes([c.obj.ref for c in free])
+                    marked, refused = marked + done, refused + why
+            if override:
+                lines = []
+                for candidate in override[:12]:
+                    group = candidate.group
+                    others = [m.name for m in group.members if m is not group.root]
+                    lines.append(f"\u2022 {group.root.name}" + (f" + {len(others)} attached part(s)" if others else "")
+                                 + "\n    Overrides: " + " ".join(group.soft or candidate.soft)
+                                 + (f"\n    Also removes: {', '.join(others[:6])}"
+                                    + (" ..." if len(others) > 6 else "") if others else ""))
+                if len(override) > 12:
+                    lines.append(f"...and {len(override) - 12} more group(s)")
+                if messagebox.askyesno(
+                        "Delete PROTECTED objects?",
+                        "WARNING: these objects are protected. Delete them anyway?\n\n" + "\n".join(lines) +
+                        "\n\nRisks: the game or a mod may respawn or mishandle what is left, a vehicle and "
+                        "everything on it is lost for good, and the save could fail to load. Each whole group is "
+                        "removed so nothing is left orphaned. A verified backup is made before saving; restore it "
+                        "if anything goes wrong. Not verified in game.",
+                        icon="warning", parent=self, default="no"):
+                    done, why = self.model.stage_deletes([c.obj.ref for c in override], override=True)
+                    marked, refused = marked + done, refused + why
+            if marked or refused:
+                self.status_var.set(f"Marked {marked} object group(s) for deletion. Save to apply; close the game "
+                                    "first." + (f" {len(refused)} refused." if refused else ""))
+            if marked:
+                self.schedule_autosave()
             refresh()
 
         def unmark():
@@ -1141,9 +1180,9 @@ class EditorGUI(tk.Tk):
         enabled = es3_delete.CLEANUP_WRITES_ENABLED
         state = "normal" if enabled else "disabled"
         ttk.Button(actions, text="Delete selected...", style="Select.TButton", state=state,
-                   command=lambda: mark(tree.selection())).pack(side="left")
+                   command=lambda: mark(tree.selection(), True)).pack(side="left")
         ttk.Button(actions, text="Delete all shown...", style="Bulk.TButton", state=state,
-                   command=lambda: mark(tree.get_children())).pack(side="left", padx=5)
+                   command=lambda: mark(tree.get_children(), False)).pack(side="left", padx=5)
         ttk.Button(actions, text="Unmark selected", command=unmark).pack(side="left", padx=5)
         if not enabled:
             ttk.Label(actions, text=es3_delete.CLEANUP_DISABLED_REASON, wraplength=700,

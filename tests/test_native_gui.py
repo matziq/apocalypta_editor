@@ -736,6 +736,56 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_world_cleanup_override_requires_explicit_selection_and_warning(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            path.write_bytes(save_text().encode("utf-8"))
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.settings["autosave"] = False
+                app.show_task("World Cleanup")
+                app.update()
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                self.assertIn("Blocked", tree.set("4000000001", "status"))
+                self.assertIn("Protected (select it to override)", tree.set("6000000001", "status"))
+                tree.selection_set(("6000000001",))
+                with patch("native_gui.messagebox.askyesno", return_value=True) as ask:
+                    self.button(app, "Delete all shown...").invoke()
+                self.assertNotIn("PROTECTED", " ".join(str(c.args[0]) for c in ask.call_args_list))
+                self.assertEqual(app.model.staged_deletes(), {"2000000001", "3000000001"})
+                app.model.unstage_deletes(["2000000001", "3000000001"])
+                tree.selection_set(("6000000001",))
+                with patch("native_gui.messagebox.askyesno", return_value=False) as ask:
+                    self.button(app, "Delete selected...").invoke()
+                self.assertEqual(ask.call_args.args[0], "Delete PROTECTED objects?")
+                self.assertEqual(ask.call_args.kwargs["default"], "no")
+                self.assertIn("box(Clone)10 + 1 attached part(s)", ask.call_args.args[1])
+                self.assertIn("ammo(Clone)11", ask.call_args.args[1])
+                self.assertEqual(app.model.staged_deletes(), set())
+                tree.selection_set(("6000000001", "4000000001"))
+                with patch("native_gui.messagebox.askyesno", return_value=True), \
+                        patch("native_gui.messagebox.showerror", side_effect=AssertionError):
+                    self.button(app, "Delete selected...").invoke()
+                    self.assertEqual(app.model.staged_deletes(), {"5000000001"})
+                    self.assertIn("overridden", tree.set("6000000001", "status"))
+                    self.assertTrue(app.save())
+                data = json.loads(path.read_text(encoding="utf-8"))
+                names = [o["name"] for o in data["newGOArray_Items"]["value"]["array"]]
+                self.assertNotIn("box(Clone)10", names)
+                self.assertNotIn("ammo(Clone)11", names)
+                self.assertIn("akms(Clone)9", names)
+            finally:
+                app.destroy()
+
     def test_world_cleanup_marks_previews_and_deletes_only_safe_objects(self):
         from test_es3_delete import save_text
         with tempfile.TemporaryDirectory() as directory:

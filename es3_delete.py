@@ -91,13 +91,42 @@ def _removal_spans(spans: list[tuple[int, int]], deleted: set[int]) -> list[tupl
     return cuts
 
 
+# Mod keys named by one object's ES3 reference. Verified from WildWasteland.dll: LightPersistence and
+# HingePersistence build these names from the live object's reference and read them only for an existing object.
+_OWNED_KEY = re.compile(r"(?:WildWasteland\.LightSwitches\.|apocasaver\.object\.)(\d+)(?:\.hinge-rotation)?")
+PATROL_KEY = "Apocapatrol.Patrol"
+PLAYER, AMBIGUOUS = "player", "ambiguous"
+
+
+@dataclass(frozen=True)
+class Group:
+    """A root object plus everything attached to it, deleted together."""
+    root: SavedObject
+    members: tuple[SavedObject, ...]
+    keys: tuple[str, ...]
+    hard: str | None
+    soft: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class Candidate:
     obj: SavedObject
     array: str
     kind: str
     reason: str | None
-    record_key: str | None
+    record_key: str | None = None
+    hard: str | None = None
+    soft: tuple[str, ...] = ()
+    group: Group | None = None
+
+    @property
+    def root_ref(self) -> str | None:
+        return self.group.root.ref if self.group is not None else self.obj.ref
+
+    @property
+    def overridable(self) -> bool:
+        """Protected only by reasons the user may knowingly override."""
+        return self.hard is None and bool(self.soft) and self.group is not None
 
 
 class DeletePlanner:
@@ -107,88 +136,222 @@ class DeletePlanner:
         self.text = text
         self.radius = float(radius)
         self.tree = tree if tree is not None else parse(text)
-        self.world = WorldTransforms(self.tree)
-        transform = self.world.player_transform
-        self.player = self.world.position(transform) if transform is not None else None
+        self.world = world = WorldTransforms(self.tree)
+        transform = world.player_transform
+        self.player = world.position(transform) if transform is not None else None
         self.id_counts = Counter(_ID.findall(text))
         self.parent_counts = Counter(_PARENT.findall(text))
-        self.candidates: dict[str, Candidate] = {}
+        self.objects = world.items + world.cars
+        self.array_of: dict[int, str] = {}
+        self.elements: dict[int, Node] = {}
         for array in ARRAYS:
             node = at(self.tree, array, "value", "array")
-            objs = [o for o in (self.world.items if array == ARRAYS[0] else self.world.cars)
-                    if o.source == "array"]
-            for obj in objs:
-                element = node.items[obj.index] if node is not None and obj.index < len(node.items) else None
-                candidate = self._judge(obj, array, element)
-                if isinstance(obj.ref, str) and obj.ref not in self.candidates:
-                    self.candidates[obj.ref] = candidate
+            for obj in (world.items if array == ARRAYS[0] else world.cars):
+                if obj.source == "array":
+                    self.array_of[id(obj)] = array
+                    if node is not None and obj.index < len(node.items):
+                        self.elements[id(obj)] = node.items[obj.index]
+        self.records: dict[int, tuple[Node | None, bool]] = {}
+        self.defined: dict[int, set[str]] = {}
+        self.inner: dict[int, set[str]] = {}
+        owners: dict[str, set[int]] = {}
+        for obj in self.objects:
+            record, own = self._own_record(obj)
+            self.records[id(obj)] = (record, own)
+            ids: set[str] = set()
+            _defined_ids(self.elements.get(id(obj), obj.object), ids)
+            if record is not None and own:
+                _defined_ids(record, ids)
+            ids |= {i for i in (obj.ref, obj.transform_id) if isinstance(i, str)}
+            self.defined[id(obj)] = ids
+            self.inner[id(obj)] = _prefab_refs(obj.object)
+            for i in ids | self.inner[id(obj)]:
+                owners.setdefault(i, set()).add(id(obj))
+        self.owners = owners
+        self.by_id = {id(obj): obj for obj in self.objects}
+        player = at(self.tree, "Player", "value", "objs", "Player")
+        self.player_ids: set[str] = set(world.player_parent_refs) | set(world.known_slots)
+        if player is not None:
+            _defined_ids(player, self.player_ids)
+            self.player_ids |= _prefab_refs(player)
+        self.player_parent = _value(at(transform, "parent", "_ES3Ref"))
+        in_car = at(self.tree, "PlayerInCar", "value")
+        in_car_value = in_car.implicit if in_car is not None and in_car.implicit is not None else at(in_car, "value")
+        self.player_in_car = not (in_car is None or in_car_value is not None and in_car_value.kind == "number"
+                                  and in_car_value.value == 0)
+        self.patrol_text = _decoded_patrol(self.tree)
+        self.member_spans = {(s.start, s.end): key for key, s in self.tree.props.items()}
+        self.children: dict[int, list[SavedObject]] = {}
+        self.parents: dict[int, object] = {}
+        for obj in self.objects:
+            parent = self._parent(obj)
+            self.parents[id(obj)] = parent
+            if isinstance(parent, SavedObject):
+                self.children.setdefault(id(parent), []).append(obj)
+        self._groups: dict[int, Group] = {}
+        self.candidates: dict[str, Candidate] = {}
+        for obj in self.objects:
+            if obj.source != "array" or not isinstance(obj.ref, str) or obj.ref in self.candidates:
+                continue
+            self.candidates[obj.ref] = self._judge(obj)
 
-    def _outside(self, token: str, spans: list[tuple[int, int]]) -> int:
-        pattern = re.compile(r"(?<!\d)" + re.escape(token) + r"(?!\d)")
-        return self.id_counts[token] - sum(len(pattern.findall(self.text, s, e)) for s, e in spans)
+    def _own_record(self, obj: SavedObject) -> tuple[Node | None, bool]:
+        record = at(self.tree, obj.name)
+        if record is None:
+            return None, True
+        if obj.source == "record":
+            return record, True
+        owner = at(record, "value", "objs", "owner")
+        own_wrapper = (_value(at(record, "__type")) == RECORD_WRAPPER
+                       and _value(at(owner, "_ES3Ref")) == obj.ref)
+        # Per-instance state saved by exact instance name (for example wheel Condition).
+        own_state = _value(at(record, "__type")) == "System.Object" and at(record, "value", "objs") is None
+        return record, own_wrapper or own_state
 
-    def _judge(self, obj: SavedObject, array: str, element: Node | None) -> Candidate:
-        kind = kind_of(obj, array)
+    def _parent(self, obj: SavedObject):
+        if obj.parent_state == "root":
+            return None
+        if obj.parent_ref in self.player_ids or self.world.belongs_to_player(obj):
+            return PLAYER
+        found = self.owners.get(obj.parent_ref, set()) - {id(obj)}
+        if obj.parent_state != "linked" or len(found) != 1:
+            return AMBIGUOUS
+        return self.by_id[next(iter(found))]
 
-        def refuse(reason):
-            return Candidate(obj, array, kind, reason, None)
+    def _root(self, obj: SavedObject):
+        seen = set()
+        while True:
+            if id(obj) in seen:
+                return AMBIGUOUS
+            seen.add(id(obj))
+            parent = self.parents[id(obj)]
+            if parent is None:
+                return obj
+            if not isinstance(parent, SavedObject):
+                return parent
+            obj = parent
+
+    def _where(self, token: str, spans: list[tuple[int, int]]) -> str:
+        keys = []
+        for match in re.finditer(r"(?<!\d)" + re.escape(token) + r"(?!\d)", self.text):
+            if any(s <= match.start() < e for s, e in spans):
+                continue
+            key = next((k for (s, e), k in self.member_spans.items() if s <= match.start() < e), "?")
+            if key not in keys:
+                keys.append(key)
+        return ", ".join(keys[:3]) + (" and more" if len(keys) > 3 else "")
+
+    def _group(self, root: SavedObject) -> Group:
+        if id(root) in self._groups:
+            return self._groups[id(root)]
+        members, queue = [], [root]
+        while queue:
+            obj = queue.pop()
+            members.append(obj)
+            queue.extend(self.children.get(id(obj), []))
+        member_ids = {id(m) for m in members}
+        hard, soft, keys, spans = None, [], [], []
+
+        def block(reason):
+            nonlocal hard
+            hard = hard or reason
 
         world = self.world
-        if element is None:
-            return refuse("The saved object entry could not be located.")
-        if obj.parent_state != "root":
-            return refuse("Attached, stored, equipped or mounted objects are not deleted.")
-        if (not isinstance(obj.ref, str) or world.ref_counts[obj.ref] != 1
-                or not isinstance(obj.transform_id, str)
-                or world.transforms.get(obj.transform_id) is not obj.transform):
-            return refuse("This object's saved identity is not unique.")
-        if _value(at(obj.object, "active")) is not True:
-            return refuse("Inactive (hidden) objects are not deleted.")
-        record_key, spans = None, [(element.start, element.end)]
-        record = at(self.tree, obj.name)
-        if record is not None:
-            owner = at(record, "value", "objs", "owner")
-            own_wrapper = (_value(at(record, "__type")) == RECORD_WRAPPER
-                           and _value(at(owner, "_ES3Ref")) == obj.ref)
-            # Per-instance state saved by exact instance name (for example wheel Condition).
-            own_state = _value(at(record, "__type")) == "System.Object" and at(record, "value", "objs") is None
-            if not (own_wrapper or own_state):
-                return refuse("A saved record with this object's name does not belong to it.")
-            sale = at(record, "value", "objs", "ForBuyInt")
-            if sale is not None:
-                amount = sale.implicit if sale.implicit is not None else at(sale, "value")
-                if amount is None or amount.kind != "number" or amount.value != 0:
-                    return refuse("Shop items are not deleted.")
-            record_key = obj.name
-            spans.append((_member_span(self.text, obj.name, record), record.end))
-        ids: set[str] = set()
-        _defined_ids(element, ids)
-        if record is not None:
-            _defined_ids(record, ids)
-        ids.add(obj.ref)
-        ids.add(obj.transform_id)
-        if any(self._outside(i, spans) for i in ids if _ID.fullmatch(i)):
-            return refuse("Other saved data (attached parts, containers, mods or spawners) refers to this object.")
-        prefab_refs = at(obj.object, "es3Prefab", "refs")
-        inner = ({v.value for v in prefab_refs.props.values() if v.kind == "string"}
-                 if prefab_refs is not None and prefab_refs.kind == "object" else set())
-        inside = Counter(m for s, e in spans for m in _PARENT.findall(self.text, s, e))
-        if any(self.parent_counts[i] - inside[i] for i in inner):
-            return refuse("Other saved objects are attached to this object.")
-        name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
-        plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in spans)
-        if plain_out and len(name_pattern.findall(self.text)) - sum(
-                len(name_pattern.findall(self.text, s, e)) for s, e in spans):
-            return refuse("Other saved data (mods, spawners or logs) mentions this object by name.")
-        for encoded in _encoded_names(obj.name):
-            if self.text.count(encoded) - sum(self.text.count(encoded, s, e) for s, e in spans):
-                return refuse("Other saved data (for example Apocapocket slots) mentions this object by an encoded name.")
-        distance = self.distance(obj)
+        if root.source == "record":
+            block("Part of a vehicle saved only in its own record (such as the player's car); never deleted.")
+        if _value(at(root.object, "active")) is not True:
+            block("Inactive (hidden) objects are not deleted.")
+        for obj in members:
+            element = self.elements.get(id(obj))
+            if obj.source != "array" or element is None:
+                block(f"{obj.name}: its saved entry could not be located.")
+                continue
+            if (not isinstance(obj.ref, str) or world.ref_counts[obj.ref] != 1
+                    or not isinstance(obj.transform_id, str)
+                    or world.transforms.get(obj.transform_id) is not obj.transform):
+                block(f"{obj.name}: its saved identity is not unique.")
+            spans.append((element.start, element.end))
+            record, own = self.records[id(obj)]
+            if not own:
+                block(f"{obj.name}: a saved record with its name does not belong to it.")
+            elif record is not None:
+                sale = at(record, "value", "objs", "ForBuyInt")
+                if sale is not None:
+                    amount = sale.implicit if sale.implicit is not None else at(sale, "value")
+                    if amount is None or amount.kind != "number" or amount.value != 0:
+                        block(f"{obj.name} is a shop item.")
+                keys.append(obj.name)
+                spans.append((_member_span(self.text, obj.name, record), record.end))
+        all_ids = set().union(*(self.defined[id(m)] | self.inner[id(m)] for m in members))
+        for key, value in self.tree.props.items():
+            match = _OWNED_KEY.fullmatch(key)
+            if match and match.group(1) in all_ids and self.owners.get(match.group(1), set()) <= member_ids:
+                keys.append(key)
+                spans.append((_member_span(self.text, key, value), value.end))
+        if self.player_parent in all_ids:
+            block("The saved player is inside this object.")
+        if hard is None:
+            ids = set().union(*(self.defined[id(m)] for m in members))
+            within = Counter(i for s, e in spans for i in _ID.findall(self.text, s, e))
+            for i in sorted(ids):
+                if _ID.fullmatch(i) and self.id_counts[i] - within[i]:
+                    block(f"Still referenced by {self._where(i, spans)}; removing that reference is not proven safe.")
+                    break
+        if hard is None:
+            inside = Counter(m for s, e in spans for m in _PARENT.findall(self.text, s, e))
+            inner = set().union(*(self.inner[id(m)] for m in members))
+            if any(self.parent_counts[i] - inside[i] for i in inner):
+                block("Other objects are attached through a reference it shares with other objects.")
+        if hard is None:
+            for obj in members:
+                name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
+                plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in spans)
+                if plain_out and len(name_pattern.findall(self.text)) - sum(
+                        len(name_pattern.findall(self.text, s, e)) for s, e in spans):
+                    block(f"{obj.name} is named by {self._where(obj.name, spans)}; removing that is not proven safe.")
+                    break
+                if any(self.text.count(form) - sum(self.text.count(form, s, e) for s, e in spans)
+                       for form in _encoded_names(obj.name)):
+                    block(f"{obj.name} is in an Apocapocket quick slot or other mod list (encoded name).")
+                    break
+        if self.array_of.get(id(root)) == "newGOArray_Cars":
+            if self.player_in_car:
+                block("The saved player may be in a vehicle (PlayerInCar is not 0).")
+            soft.append("It is a vehicle.")
+        if len(members) > 1:
+            soft.append(f"{len(members) - 1} attached part(s) are deleted with it.")
+        mod_keys = [k for k in keys if _OWNED_KEY.fullmatch(k)]
+        if mod_keys:
+            soft.append(f"Removes {len(mod_keys)} mod setting key(s) that belong only to it "
+                        "(light switches or hinge state).")
+        if self.patrol_text and any(m.name in self.patrol_text for m in members):
+            soft.append("Apocapatrol lists it as a patrol car; the mod logs \"not found\" and retires it.")
+        distance = self.distance(root)
         if distance is None:
-            return refuse("The saved player position or this object's position cannot be resolved.")
-        if distance < self.radius:
-            return refuse(f"Within {self.radius:g} units of the player horizontally ({distance:.0f}).")
-        return Candidate(obj, array, kind, None, record_key)
+            block("The saved player position or this object's position cannot be resolved.")
+        elif distance < self.radius:
+            soft.append(f"Within {self.radius:g} units of the player horizontally ({distance:.0f}).")
+        group = Group(root, tuple(members), tuple(dict.fromkeys(keys)), hard, tuple(soft))
+        self._groups[id(root)] = group
+        return group
+
+    def _judge(self, obj: SavedObject) -> Candidate:
+        array = self.array_of[id(obj)]
+        kind = kind_of(obj, array)
+        root = self._root(obj)
+        if root == PLAYER:
+            hard = "Carried, equipped or stored by the player."
+            return Candidate(obj, array, kind, hard, hard=hard)
+        if root == AMBIGUOUS:
+            hard = "Attached to something that cannot be uniquely identified."
+            return Candidate(obj, array, kind, hard, hard=hard)
+        group = self._group(root)
+        soft = group.soft
+        if root is not obj:
+            soft = (f"Attached to {root.name}; the whole group is deleted together.",) + soft
+        reason = group.hard or ("; ".join(soft) if soft else None)
+        record_key = obj.name if obj.name in group.keys else None
+        return Candidate(obj, array, kind, reason, record_key, group.hard, soft, group)
 
     def distance(self, obj: SavedObject) -> float | None:
         """Horizontal X/Z distance from the saved player, in world units (height ignored)."""
@@ -202,9 +365,30 @@ class DeletePlanner:
         return "This object is not in the saved object lists." if candidate is None else candidate.reason
 
 
-def apply_deletes(text: str, refs) -> str:
-    """Delete each object's array entry and own record; verify the result or raise."""
-    refs = set(refs)
+def _prefab_refs(node: Node | None) -> set[str]:
+    refs = at(node, "es3Prefab", "refs")
+    if refs is None or refs.kind != "object":
+        return set()
+    return {v.value for v in refs.props.values() if v.kind == "string" and v.value}
+
+
+def _decoded_patrol(tree: Node) -> str:
+    import base64
+    node = at(tree, PATROL_KEY, "value")
+    if node is None or node.kind != "string":
+        return ""
+    try:
+        return base64.b64decode(node.value).decode("utf-8", "replace")
+    except ValueError:
+        return ""
+
+
+def apply_deletes(text: str, refs, overrides=(), edited=()) -> str:
+    """Delete each chosen group (entries, own records, owned mod keys); verify or raise.
+
+    refs: group root references. overrides: refs whose overridable protections the user approved.
+    """
+    refs, overrides, edited = set(refs), set(overrides), set(edited)
     if not refs:
         return text
     if not CLEANUP_WRITES_ENABLED:
@@ -212,24 +396,29 @@ def apply_deletes(text: str, refs) -> str:
     tree = parse(text)
     # Staging enforces the chosen radius; the write re-checks at the minimum radius as a floor.
     planner = DeletePlanner(text, tree, MIN_RADIUS)
-    chosen = []
+    groups: dict[int, Group] = {}
     for ref in refs:
-        reason = planner.reason(ref)
-        if reason:
-            name = planner.candidates[ref].obj.name if ref in planner.candidates else ref
-            raise ValueError(f"{name}: {reason}")
-        chosen.append(planner.candidates[ref])
+        candidate = planner.candidates.get(ref)
+        if candidate is None or candidate.group is None:
+            raise ValueError(f"{ref}: {planner.reason(ref)}")
+        if candidate.hard or (candidate.soft and ref not in overrides):
+            raise ValueError(f"{candidate.obj.name}: {candidate.reason}")
+        groups[id(candidate.group.root)] = candidate.group
+    members = {id(m): m for g in groups.values() for m in g.members}
+    deleted_refs = {m.ref for m in members.values()}
+    if deleted_refs & edited:
+        raise ValueError("An object marked for deletion also has other edits; reset its edits first.")
     cuts = []
     for array in ARRAYS:
         node = at(tree, array, "value", "array")
-        deleted = {c.obj.index for c in chosen if c.array == array}
-        if deleted:
-            cuts += _removal_spans([(item.start, item.end) for item in node.items], deleted)
-    members = [(key, value) for key, value in tree.props.items()]
-    keys = {c.record_key for c in chosen if c.record_key}
+        indexes = {m.index for m in members.values() if planner.array_of.get(id(m)) == array}
+        if indexes:
+            cuts += _removal_spans([(item.start, item.end) for item in node.items], indexes)
+    root_members = list(tree.props.items())
+    keys = {k for g in groups.values() for k in g.keys}
     if keys:
-        spans = [(_member_span(text, key, value), value.end) for key, value in members]
-        cuts += _removal_spans(spans, {i for i, (key, _) in enumerate(members) if key in keys})
+        spans = [(_member_span(text, key, value), value.end) for key, value in root_members]
+        cuts += _removal_spans(spans, {i for i, (key, _) in enumerate(root_members) if key in keys})
     result = text
     for start, end in sorted(cuts, reverse=True):
         result = result[:start] + result[end:]
@@ -237,12 +426,12 @@ def apply_deletes(text: str, refs) -> str:
     world = WorldTransforms(check)
     before = WorldTransforms(tree)
     remaining = {o.ref for o in world.items + world.cars}
-    expected = {o.ref for o in before.items + before.cars} - refs
-    if refs & remaining or remaining != expected:
+    expected = {o.ref for o in before.items + before.cars} - deleted_refs
+    if deleted_refs & remaining or remaining != expected:
         raise ValueError("The deletion did not verify after editing; nothing was written.")
-    if set(check.props) != {key for key, _ in members} - keys:
+    if set(check.props) != {key for key, _ in root_members} - keys:
         raise ValueError("Unrelated saved records changed during deletion; nothing was written.")
     left = Counter(_ID.findall(result))
-    if any(left[c.obj.ref] for c in chosen):
+    if any(left[i] for m in members.values() for i in (m.ref, m.transform_id)):
         raise ValueError("A deleted object is still referenced; nothing was written.")
     return result
