@@ -1041,7 +1041,7 @@ class EditorGUI(tk.Tk):
         radius_box = ttk.Spinbox(bar, textvariable=radius_var, width=6, increment=25,
                                  from_=es3_delete.MIN_RADIUS, to=es3_delete.MAX_RADIUS)
         radius_box.pack(side="left", padx=5)
-        ttk.Label(bar, text="m of the player").pack(side="left")
+        ttk.Label(bar, text="units of the player (horizontal X/Z)").pack(side="left")
 
         def apply_radius(_event=None):
             try:
@@ -1049,11 +1049,11 @@ class EditorGUI(tk.Tk):
                 self.model.set_delete_radius(float(radius_var.get()))
             except ValueError:
                 radius_var.set(f"{self.model.delete_planner.radius:g}")
-                self.error("Invalid radius", f"Enter {es3_delete.MIN_RADIUS:g} to {es3_delete.MAX_RADIUS:g} meters. "
+                self.error("Invalid radius", f"Enter {es3_delete.MIN_RADIUS:g} to {es3_delete.MAX_RADIUS:g} world units. "
                            "Objects closer to the player than this are never deleted.")
                 return
             dropped = before - len(self.model.staged_deletes())
-            self.status_var.set(f"Protection radius set to {self.model.delete_planner.radius:g} m."
+            self.status_var.set(f"Protection radius set to {self.model.delete_planner.radius:g} units."
                                 + (f" {dropped} marked object(s) inside it were unmarked." if dropped else ""))
             refresh()
 
@@ -1081,8 +1081,8 @@ class EditorGUI(tk.Tk):
                   "All": {"corpse", "item", "vehicle"}}
 
         def distance(obj):
-            meters = self.model.delete_planner.distance(obj)
-            return "" if meters is None else f"{meters:.0f} m"
+            units = self.model.delete_planner.distance(obj)
+            return "" if units is None else f"{units:.0f}"
 
         def refresh():
             planner = self.model.delete_planner
@@ -1101,7 +1101,7 @@ class EditorGUI(tk.Tk):
                 shown += 1
             deletable = sum(1 for c in planner.candidates.values() if not c.reason)
             where = ("The saved player position is unresolved, so nothing can be deleted. " if planner.player is None
-                     else f"Objects within {planner.radius:g} m of the player are protected. ")
+                     else f"Objects within {planner.radius:g} units (horizontal X/Z) of the player are protected. ")
             summary.set(f"{shown} shown. {deletable} objects can be deleted; {len(marked)} marked. " + where +
                         "Marked objects are removed only when you save. The game treats them as destroyed; "
                         "nothing else in the save changes.")

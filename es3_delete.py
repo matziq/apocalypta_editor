@@ -21,8 +21,8 @@ from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 DELETE_PREFIX = "delete:"
 CLEANUP_WRITES_ENABLED = True
 CLEANUP_DISABLED_REASON = "World Cleanup writes are disabled."
-# Objects within this straight-line distance of the saved player are never deleted.
-# 1 world unit = 1 m (verified from game/mod code: vanilla DeleteFarAwayItems uses 5000 = 5 km).
+# Objects within this horizontal (X/Z) distance of the saved player are never deleted, in world units
+# (Unity units are conventionally meters; not verified in game).
 DEFAULT_RADIUS = 100.0
 MIN_RADIUS = 25.0
 MAX_RADIUS = 5000.0
@@ -103,7 +103,7 @@ class Candidate:
 class DeletePlanner:
     def __init__(self, text: str, tree: Node | None = None, radius: float = DEFAULT_RADIUS):
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
-            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} m.")
+            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.text = text
         self.radius = float(radius)
         self.tree = tree if tree is not None else parse(text)
@@ -187,16 +187,15 @@ class DeletePlanner:
         if distance is None:
             return refuse("The saved player position or this object's position cannot be resolved.")
         if distance < self.radius:
-            return refuse(f"Within {self.radius:g} m of the player ({distance:.0f} m).")
+            return refuse(f"Within {self.radius:g} units of the player horizontally ({distance:.0f}).")
         return Candidate(obj, array, kind, None, record_key)
 
     def distance(self, obj: SavedObject) -> float | None:
-        """Straight-line 3D distance from the saved player, in meters (world units)."""
+        """Horizontal X/Z distance from the saved player, in world units (height ignored)."""
         point = self.world.position(obj.transform) if obj.transform is not None else None
         if point is None or self.player is None:
             return None
-        return math.dist((point["x"], point["y"], point["z"]),
-                         (self.player["x"], self.player["y"], self.player["z"]))
+        return math.hypot(point["x"] - self.player["x"], point["z"] - self.player["z"])
 
     def reason(self, ref: str) -> str | None:
         candidate = self.candidates.get(ref)

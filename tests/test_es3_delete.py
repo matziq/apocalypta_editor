@@ -124,11 +124,14 @@ class PlayerRadiusTests(unittest.TestCase):
         corpse.update(zip("xyz", corpse_pos))
         return DeletePlanner(json.dumps(data), radius=radius)
 
-    def test_radius_boundary_is_3d_meters(self):
-        self.assertIn("Within 100 m", self.planner_with((99.9, 0, 0)).reason("2000000001"))
+    def test_radius_boundary_is_horizontal_xz(self):
+        self.assertIn("Within 100 units", self.planner_with((99.9, 0, 0)).reason("2000000001"))
         self.assertIsNone(self.planner_with((100, 0, 0)).reason("2000000001"))
-        self.assertIn("Within 100 m", self.planner_with((60, 79.9, 0)).reason("2000000001"))
-        self.assertIsNone(self.planner_with((60, 0, 80), radius=25).reason("2000000001"))
+        self.assertIn("Within 100 units", self.planner_with((60, 0, 79.9)).reason("2000000001"))
+        self.assertIsNone(self.planner_with((60, 0, 80)).reason("2000000001"))
+        # Height is ignored: far above or below the player but horizontally close stays protected.
+        self.assertIn("Within 100 units", self.planner_with((10, 500, 10)).reason("2000000001"))
+        self.assertIsNone(self.planner_with((0, 0, 25), radius=25).reason("2000000001"))
         for radius in (0, 24.9, 5001):
             with self.subTest(radius=radius), self.assertRaises(ValueError):
                 self.planner_with((500, 0, 500), radius=radius)
@@ -143,7 +146,7 @@ class PlayerRadiusTests(unittest.TestCase):
         self.assertEqual(model.stage_deletes(["2000000001"])[0], 1)
         model.set_delete_radius(1000)
         self.assertEqual(model.staged_deletes(), set())
-        self.assertIn("Within 1000 m", model.delete_planner.reason("2000000001"))
+        self.assertIn("Within 1000 units", model.delete_planner.reason("2000000001"))
 
 
 class CleanupDisabledTests(unittest.TestCase):

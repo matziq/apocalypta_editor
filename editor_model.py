@@ -41,7 +41,7 @@ class EditorModel:
         from es3_delete import MAX_RADIUS, MIN_RADIUS
         radius = float(radius)
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
-            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} m.")
+            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.delete_radius = radius
         self._delete_planner = None
         self.unstage_deletes([ref for ref in self.staged_deletes() if self.delete_planner.reason(ref)])
