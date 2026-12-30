@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from es3_parser import Node, at, parse
+from es3_modstate import PATROL_KEY, read_mod_state
 from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
@@ -94,7 +95,6 @@ def _removal_spans(spans: list[tuple[int, int]], deleted: set[int]) -> list[tupl
 # Mod keys named by one object's ES3 reference. Verified from WildWasteland.dll: LightPersistence and
 # HingePersistence build these names from the live object's reference and read them only for an existing object.
 _OWNED_KEY = re.compile(r"(?:WildWasteland\.LightSwitches\.|apocasaver\.object\.)(\d+)(?:\.hinge-rotation)?")
-PATROL_KEY = "Apocapatrol.Patrol"
 PLAYER, AMBIGUOUS = "player", "ambiguous"
 
 
@@ -179,7 +179,8 @@ class DeletePlanner:
         in_car_value = in_car.implicit if in_car is not None and in_car.implicit is not None else at(in_car, "value")
         self.player_in_car = not (in_car is None or in_car_value is not None and in_car_value.kind == "number"
                                   and in_car_value.value == 0)
-        self.patrol_text = _decoded_patrol(self.tree)
+        self.mods = read_mod_state(self.tree)
+        self.patrol_text = self.mods.patrol_text
         self.member_spans = {(s.start, s.end): key for key, s in self.tree.props.items()}
         self.children: dict[int, list[SavedObject]] = {}
         self.parents: dict[int, object] = {}
@@ -259,6 +260,9 @@ class DeletePlanner:
         world = self.world
         if root.source == "record":
             block("Part of a vehicle saved only in its own record (such as the player's car); never deleted.")
+        for obj in members:
+            if obj.name in self.mods.owned:
+                block(f"Your vehicle{'' if obj is root else ' ' + obj.name}: {self.mods.owned[obj.name]}")
         if _value(at(root.object, "active")) is not True:
             block("Inactive (hidden) objects are not deleted.")
         for obj in members:
@@ -324,6 +328,10 @@ class DeletePlanner:
         if mod_keys:
             soft.append(f"Removes {len(mod_keys)} mod setting key(s) that belong only to it "
                         "(light switches or hinge state).")
+        if self.mods.patrol_unreadable and any(m.name in self.patrol_text for m in members):
+            block("Apocapatrol lists it, but its patrol data could not be decoded.")
+        if any(self.mods.entered(m.name) for m in members):
+            soft.append("You have sat in this vehicle (Patrols marks it as the player's).")
         if self.patrol_text and any(m.name in self.patrol_text for m in members):
             soft.append("Apocapatrol lists it as a patrol car; the mod logs \"not found\" and retires it.")
         distance = self.distance(root)
@@ -370,17 +378,6 @@ def _prefab_refs(node: Node | None) -> set[str]:
     if refs is None or refs.kind != "object":
         return set()
     return {v.value for v in refs.props.values() if v.kind == "string" and v.value}
-
-
-def _decoded_patrol(tree: Node) -> str:
-    import base64
-    node = at(tree, PATROL_KEY, "value")
-    if node is None or node.kind != "string":
-        return ""
-    try:
-        return base64.b64decode(node.value).decode("utf-8", "replace")
-    except ValueError:
-        return ""
 
 
 def apply_deletes(text: str, refs, overrides=(), edited=()) -> str:

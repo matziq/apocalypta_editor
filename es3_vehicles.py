@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+from es3_modstate import read_mod_state
 from es3_items import Item, LIQUIDS, WHEELS, _number, _value
 from es3_parser import Node, at
 from es3_scalars import Scalar, WRAPPER
@@ -13,6 +14,9 @@ from es3_world import WorldTransforms
 
 RECORD_ONLY_READONLY = ("Saved only in its own record (not in the vehicle list). Shown read-only: "
                         "how the game restores this vehicle is not yet proven.")
+
+NO_RECORD = ("No separate record is saved for this vehicle (only its world entry), "
+             "so it has no fuel or condition values to edit.")
 
 WHEEL_MOUNTS = {
     "3278462540176318831": "Front right wheel",
@@ -39,17 +43,21 @@ def inspect_vehicles(tree: Node, world: WorldTransforms, items: list[Item]) -> l
     mounts = defaultdict(list)
     prefab_vehicles = defaultdict(dict)
     vehicles = []
+    mods = read_mod_state(tree)
     for car in world.cars:
         vehicle = Vehicle(f"vehicle:{car.ref if car.ref is not None else car.name}:{car.index}",
                           car.name, car.ref)
         vehicles.append(vehicle)
+        if car.name in mods.owned:
+            vehicle.warnings.append(f"Yours: {mods.owned[car.name]} Protected from World Cleanup.")
         record = at(tree, car.name)
         data = at(record, "value", "objs") if _value(at(record, "__type")) == WRAPPER else None
         owner = at(data, "owner")
         matched = bool(data and owner and car.ref and refs[car.ref] == 1
                        and _value(at(owner, "_ES3Ref")) == car.ref)
         if not matched:
-            vehicle.warnings.append("Vehicle object and scalar record cannot be uniquely matched.")
+            vehicle.warnings.append(NO_RECORD if record is None else
+                                    "Vehicle object and scalar record cannot be uniquely matched.")
             continue
         prefab_refs = at(car.object, "es3Prefab", "refs")
         if prefab_refs is not None and prefab_refs.kind == "object":

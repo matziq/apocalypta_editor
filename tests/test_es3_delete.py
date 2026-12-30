@@ -90,6 +90,60 @@ class DeleteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "other edits"):
             apply_deletes(text, ["5000000001"], overrides={"5000000001"}, edited={"6000000001"})
 
+    def test_player_car_and_hitched_trailer_are_hard_blocked(self):
+        import base64
+        import struct
+        from es3_modstate import _CAR_FIELDS, decode_patrols
+        from es3_vehicles import NO_RECORD, inspect_vehicles
+
+        def string(value):
+            raw = value.encode()
+            return bytes([len(raw)]) + raw
+
+        def car(name, entered):
+            out = b""
+            for key, kind in _CAR_FIELDS:
+                out += {"s": lambda: string(name if key == "carName" else ""),
+                        "f": lambda: struct.pack("<f", 0.0), "i": lambda: struct.pack("<i", 0),
+                        "b": lambda: bytes([1 if key == "playerEntered" and entered else 0])}[kind]()
+            return out
+
+        cars = [("Motorcycle(Clone)20", True, ""), ("Driven(Clone)22", True, "Trailer_Big(Clone)21")]
+        blob = (struct.pack("<ii", 1129271361, 14) + string("SaveGame2.es3") + struct.pack("<ii", 0, len(cars))
+                + b"".join(car(n, e) for n, e, _ in cars) + struct.pack("<f", 0) + string("") + string("")
+                + struct.pack("<ii", 844252247, len(cars)) + b"".join(string(tr) + b"\0" for *_, tr in cars))
+        self.assertEqual([(c.name, c.player_entered, c.trailer) for c in decode_patrols(blob)], cars)
+        data = json.loads(save_text())
+        data["newGOArray_Cars"]["value"]["array"] += [
+            obj("Motorcycle(Clone)20", "8100000001", "8100000002"),
+            obj("Trailer_Big(Clone)21", "8200000001", "8200000002", prefab_refs={"1": "8200000009"}),
+            obj("Driven(Clone)22", "8300000001", "8300000002")]
+        data["newGOArray_Items"]["value"]["array"].append(
+            obj("armorplate(Clone)23", "8400000001", "8400000002", parent="8200000009"))
+        data["WildWasteland.Perks.Merchants.v1"] = {"__type": "string", "value": json.dumps({"lastCar": "Driven(Clone)22"})}
+        data["Apocapatrol.Patrol"] = {"__type": "string", "value": base64.b64encode(blob).decode()}
+        text = json.dumps(data, indent=1)
+        planner = DeletePlanner(text)
+        trailer, part = planner.candidates["8200000001"], planner.candidates["8400000001"]
+        self.assertIn("Hitched to your car Driven(Clone)22", trailer.hard)
+        self.assertEqual(part.hard, trailer.hard)
+        self.assertIn("car you last drove", planner.candidates["8300000001"].hard)
+        bike = planner.candidates["8100000001"]
+        self.assertIsNone(bike.hard)
+        self.assertIn("You have sat in this vehicle", bike.reason)
+        for ref in ("8200000001", "8300000001"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "Your vehicle"):
+                apply_deletes(text, [ref], overrides={ref})
+        self.assertIn("8100000001", text)
+        apply_deletes(text, ["8100000001"], overrides={"8100000001"})
+        tree = parse(text)
+        vehicles = {v.name: v.warnings for v in inspect_vehicles(tree, WorldTransforms(tree), [])}
+        self.assertIn(NO_RECORD, vehicles["Trailer_Big(Clone)21"])
+        self.assertTrue(any(w.startswith("Yours: Hitched") for w in vehicles["Trailer_Big(Clone)21"]))
+        data["Apocapatrol.Patrol"]["value"] = base64.b64encode(blob[:-3]).decode()
+        broken = DeletePlanner(json.dumps(data, indent=1))
+        self.assertIn("could not be decoded", broken.candidates["8100000001"].hard)
+
     def test_model_override_is_explicit_and_rechecked_on_save(self):
         text = save_text()
         model = EditorModel(text.encode())
