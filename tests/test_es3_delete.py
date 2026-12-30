@@ -79,6 +79,15 @@ class DeleteTests(unittest.TestCase):
             self.assertEqual(result[node.start:node.end], text[old.start:old.end])
         self.assertEqual(apply_deletes(text, []), text)
 
+    def test_apocapocket_url_encoded_slot_reference_protects_item(self):
+        # Regression: v2.0.14 deleted quick-slot weapons because Apocapocket stores "%28Clone%29".
+        data = json.loads(save_text())
+        data["Apocapocket.Slots"] = {"__type": "string", "value": json.dumps({"version": 3, "entries": [
+            "4|Weapon|0|9|0|0|0|0|0|0|1|1|424.0|-10.5|489.7|bandage_1%28Clone%298"]})}
+        planner = DeletePlanner(json.dumps(data, indent=1))
+        self.assertIn("encoded name", planner.reason("3000000001"))
+        self.assertIsNone(planner.reason("2000000001"))
+
     def test_delete_every_array_member_and_refusals_write_nothing(self):
         text = save_text()
         cars_only = apply_deletes(text, ["2000000001", "3000000001"])

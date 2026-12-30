@@ -28,6 +28,16 @@ _ID = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 _PARENT = re.compile(r'"parent"\s*:\s*\{\s*"_ES3Ref"\s*:\s*"(\d+)"\s*\}')
 
 
+def _encoded_names(name: str) -> set[str]:
+    """Escaped spellings mods use for object names (Apocapocket URL-encodes, e.g. %28Clone%29)."""
+    from urllib.parse import quote, quote_plus
+    forms = {quote(name, safe=""), quote_plus(name, safe=""), quote(name, safe="()")}
+    forms |= {re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), form) for form in forms}
+    forms.add(name.replace("(", "\\u0028").replace(")", "\\u0029"))
+    forms.discard(name)
+    return forms
+
+
 def _value(node: Node | None):
     return node.value if node is not None else None
 
@@ -162,6 +172,9 @@ class DeletePlanner:
         if plain_out and len(name_pattern.findall(self.text)) - sum(
                 len(name_pattern.findall(self.text, s, e)) for s, e in spans):
             return refuse("Other saved data (mods, spawners or logs) mentions this object by name.")
+        for encoded in _encoded_names(obj.name):
+            if self.text.count(encoded) - sum(self.text.count(encoded, s, e) for s, e in spans):
+                return refuse("Other saved data (for example Apocapocket slots) mentions this object by an encoded name.")
         return Candidate(obj, array, kind, None, record_key)
 
     def reason(self, ref: str) -> str | None:
