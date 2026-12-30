@@ -1,8 +1,9 @@
 import json
 import unittest
+from unittest.mock import patch
 
 from editor_model import EditorModel
-from es3_delete import DELETE_PREFIX, DeletePlanner, apply_deletes
+from es3_delete import CLEANUP_DISABLED_REASON, DELETE_PREFIX, DeletePlanner, apply_deletes
 from es3_document import inspect_document, serialize_document
 from es3_parser import parse
 from es3_world import WorldTransforms
@@ -44,6 +45,11 @@ def save_text():
 
 
 class DeleteTests(unittest.TestCase):
+    def setUp(self):
+        enabled = patch("es3_delete.CLEANUP_WRITES_ENABLED", True)
+        enabled.start()
+        self.addCleanup(enabled.stop)
+
     def test_planner_allows_only_unreferenced_loose_objects(self):
         planner = DeletePlanner(save_text())
         reasons = {c.obj.name: c.reason for c in planner.candidates.values()}
@@ -97,6 +103,19 @@ class DeleteTests(unittest.TestCase):
                                       "item:3000000001:1:Quantity": "5"})
 
 
+class CleanupDisabledTests(unittest.TestCase):
+    def test_cleanup_writes_are_disabled_everywhere(self):
+        text = save_text()
+        model = EditorModel(text.encode())
+        self.assertEqual(model.stage_deletes(["2000000001"]), (0, [CLEANUP_DISABLED_REASON]))
+        self.assertEqual(model.changes(), {})
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            apply_deletes(text, ["2000000001"])
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            serialize_document(text, {DELETE_PREFIX + "2000000001": True})
+        self.assertEqual(apply_deletes(text, []), text)
+
+
 class RecordOnlyVehicleTests(unittest.TestCase):
     def test_car_saved_only_in_its_record_is_a_vehicle_with_mounted_engine(self):
         car = obj("Vulture(Clone)1922", "9000000001", "9000000002")
@@ -114,10 +133,15 @@ class RecordOnlyVehicleTests(unittest.TestCase):
                 "owner": car, **hinges}}},
             "newGOArray_Items": {"__type": WRAPPER, "value": {"array": [engine]}},
             "newGOArray_Cars": {"__type": WRAPPER, "value": {"array": []}},
+            "weaponsAmmoInGun": {"__type": WRAPPER, "value": {"objs": {"akms": {"__type": "int", "value": 3}}}},
         })
         document = inspect_document(text)
         self.assertEqual([v.name for v in document.vehicles], ["Vulture(Clone)1922"])
         self.assertEqual(document.items[0].location, "Attached to Vulture(Clone)1922 (Engine)")
+        vehicle = document.vehicles[0]
+        self.assertEqual(vehicle.fields, [])
+        self.assertIn("read-only", " ".join(vehicle.warnings))
+        self.assertFalse([f for f in document.fields if f.id.startswith("vehicle:9000000001:")])
         self.assertIn("This object is not in the saved object lists.",
                       DeletePlanner(text).reason("9000000001"))
         renamed = text.replace('"name": "Vulture(Clone)1922"', '"name": "Other(Clone)1"', 1)

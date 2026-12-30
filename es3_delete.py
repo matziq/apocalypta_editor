@@ -18,6 +18,11 @@ from es3_parser import Node, at, parse
 from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
+# Disabled after a reported in-game loss of a record-only car (Vulture(Clone)1922) following cleanup.
+# Re-enable only once the dependency is proven and covered by a regression test.
+CLEANUP_WRITES_ENABLED = False
+CLEANUP_DISABLED_REASON = ("World Cleanup writes are disabled: a cleanup made a player car disappear in game. "
+                           "The list is read-only until the cause is proven.")
 ARRAYS = ("newGOArray_Items", "newGOArray_Cars")
 _ID = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 _PARENT = re.compile(r'"parent"\s*:\s*\{\s*"_ES3Ref"\s*:\s*"(\d+)"\s*\}')
@@ -169,6 +174,8 @@ def apply_deletes(text: str, refs) -> str:
     refs = set(refs)
     if not refs:
         return text
+    if not CLEANUP_WRITES_ENABLED:
+        raise ValueError(CLEANUP_DISABLED_REASON)
     tree = parse(text)
     planner = DeletePlanner(text, tree)
     chosen = []

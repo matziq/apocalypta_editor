@@ -589,8 +589,8 @@ class EditorGUI(tk.Tk):
             "Vehicles": "Repair and top off verified components and fuel. Trailer fuel is excluded.",
             "Saved Items": "Select an existing item to inspect editable fields and known location evidence.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
-            "World Cleanup": "Delete corpses and loose items from the world to reduce clutter. "
-                             "Anything referenced elsewhere, attached, carried or used by mods is protected.",
+            "World Cleanup": "Read-only for now: lists corpses and loose items and why each is protected. "
+                             "Deleting is disabled after a cleanup made a player car disappear in game.",
             "Settings": "Edit verified game settings. Game-slot copies and settings files are not synchronized.",
             "Mod Manager": "Install BepInEx mods from zip files, verify installed files and remove mods with backup restore.",
         }
@@ -1107,11 +1107,17 @@ class EditorGUI(tk.Tk):
             self.schedule_autosave()
             refresh()
 
-        ttk.Button(actions, text="Delete selected...", style="Select.TButton",
+        import es3_delete
+        enabled = es3_delete.CLEANUP_WRITES_ENABLED
+        state = "normal" if enabled else "disabled"
+        ttk.Button(actions, text="Delete selected...", style="Select.TButton", state=state,
                    command=lambda: mark(tree.selection())).pack(side="left")
-        ttk.Button(actions, text="Delete all shown...", style="Bulk.TButton",
+        ttk.Button(actions, text="Delete all shown...", style="Bulk.TButton", state=state,
                    command=lambda: mark(tree.get_children())).pack(side="left", padx=5)
         ttk.Button(actions, text="Unmark selected", command=unmark).pack(side="left", padx=5)
+        if not enabled:
+            ttk.Label(actions, text=es3_delete.CLEANUP_DISABLED_REASON, wraplength=700,
+                      style="TaskMuted.TLabel").pack(side="left", padx=10)
         kinds.bind("<<ComboboxSelected>>", lambda _e: refresh())
         parent.rowconfigure(1, weight=1)
         refresh()

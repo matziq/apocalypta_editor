@@ -11,6 +11,9 @@ from es3_parser import Node, at
 from es3_scalars import Scalar, WRAPPER
 from es3_world import WorldTransforms
 
+RECORD_ONLY_READONLY = ("Saved only in its own record (not in the vehicle list). Shown read-only: "
+                        "how the game restores this vehicle is not yet proven.")
+
 WHEEL_MOUNTS = {
     "3278462540176318831": "Front right wheel",
     "1533047110744586257": "Rear left wheel",
@@ -66,7 +69,9 @@ def inspect_vehicles(tree: Node, world: WorldTransforms, items: list[Item]) -> l
         liquid_node = at(data, "Liquid")
         liquid = _number(liquid_node, "float")
         capacity = _number(at(data, "LiquidCapacity"), "float")
-        if "trailer" in car.name.lower():
+        if car.source == "record":
+            vehicle.warnings.append(RECORD_ONLY_READONLY)
+        elif "trailer" in car.name.lower():
             vehicle.warnings.append("Trailer liquid fields are not identified as fuel.")
         elif liquid is not None and capacity is not None and capacity.value > 0 and 0 <= liquid.value <= capacity.value:
             if liquid_node.implicit is not None and at(liquid_node, "value") is not None:
@@ -77,6 +82,7 @@ def inspect_vehicles(tree: Node, world: WorldTransforms, items: list[Item]) -> l
             vehicle.warnings.append("Fuel or saved tank capacity is invalid or unsupported.")
 
     parent_counts = Counter(obj.parent_ref for obj in world.items if obj.parent_ref)
+    record_refs = {car.ref for car in world.cars if car.source == "record"}
     for item in items:
         obj = item.object
         prefab = _value(at(obj.object, "es3Prefab", "prefabId"))
@@ -96,6 +102,8 @@ def inspect_vehicles(tree: Node, world: WorldTransforms, items: list[Item]) -> l
             item.attached_to = f"{vehicle.name} · {mount_label}"
             item.location = f"Attached to {vehicle.name} ({mount_label})"
             vehicle.parts.append(item)
+            if vehicle.ref is not None and vehicle.ref in record_refs:
+                continue
             for scalar in item.fields:
                 if scalar.id.endswith(":Condition"):
                     vehicle.fields.append(scalar)

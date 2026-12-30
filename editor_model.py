@@ -37,7 +37,10 @@ class EditorModel:
 
     def stage_deletes(self, refs) -> tuple[int, list[str]]:
         """Mark existing world objects for deletion; return (marked, refusals)."""
+        import es3_delete
         from es3_delete import DELETE_PREFIX
+        if not es3_delete.CLEANUP_WRITES_ENABLED:
+            return 0, [es3_delete.CLEANUP_DISABLED_REASON]
         marked, refused = 0, []
         for ref in refs:
             candidate = self.delete_planner.candidates.get(ref)

@@ -97,6 +97,9 @@ def serialize_document(text: str, changes: dict) -> str:
                                if key.startswith(("item:", "vehicle:")) and key.count(":") >= 2}) & deletes
     if conflicts:
         raise ValueError("An object marked for deletion also has other edits; reset its edits first.")
+    import es3_delete
+    if not es3_delete.CLEANUP_WRITES_ENABLED and any(key.startswith(DELETE_PREFIX) for key in changes):
+        raise ValueError(es3_delete.CLEANUP_DISABLED_REASON)
     text = apply_moves(text, moves)
     document = inspect_document(text)
     result = serialize_fields(text, scalars, document.fields)

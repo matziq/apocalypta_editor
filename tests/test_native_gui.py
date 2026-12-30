@@ -750,6 +750,13 @@ class NativeGuiTests(unittest.TestCase):
                 app.settings["autosave"] = False
                 app.show_task("World Cleanup")
                 app.update()
+                self.assertIn("disabled", str(self.button(app, "Delete selected...").cget("state")))
+                self.assertIn("disabled", str(self.button(app, "Delete all shown...").cget("state")))
+                enabled = patch("es3_delete.CLEANUP_WRITES_ENABLED", True)
+                enabled.start()
+                self.addCleanup(enabled.stop)
+                app.show_task("World Cleanup")
+                app.update()
                 tree = self.descendant(app.task_frame, "Treeview")
                 self.assertEqual(set(tree.get_children()), {"2000000001"})
                 tree.selection_set(tree.get_children())
