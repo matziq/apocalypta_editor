@@ -756,6 +756,77 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_home_and_end_jump_to_first_and_last_rows_in_every_list(self):
+        from test_es3_delete import save_text
+        from native_gui import tree_rows
+
+        def press(app, tree, key):
+            tree.focus_force()
+            app.update()
+            tree.event_generate(key)
+            app.update()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            items_path = root / "SaveGame1.es3"
+            items_path.write_text(synthetic_save(), encoding="utf-8")
+            cleanup_path = root / "SaveGame2.es3"
+            cleanup_path.write_text(save_text(), encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=items_path,
+                            discover_latest=False)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.update()
+                app.show_task("Saved Items")
+                app.update()
+                tree = app.tree
+                rows = tree_rows(tree)
+                self.assertGreater(len(rows), len(tree.get_children()))
+                press(app, tree, "<End>")
+                self.assertEqual(tree.selection(), (rows[-1],))
+                self.assertEqual(tree.focus(), rows[-1])
+                press(app, tree, "<Home>")
+                self.assertEqual(tree.selection(), (rows[0],))
+                for row in tree.get_children():
+                    tree.item(row, open=False)
+                press(app, tree, "<Control-End>")
+                self.assertEqual(tree.selection(), (tree.get_children()[-1],))
+                press(app, tree, "<Shift-Home>")
+                self.assertEqual(tree.selection(), (tree.get_children()[0],))
+
+                app.show_task("Item Map")
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                press(app, tree, "<End>")
+                self.assertEqual(tree.selection(), (tree.get_children()[-1],))
+                press(app, tree, "<Home>")
+                self.assertEqual(tree.selection(), (tree.get_children()[0],))
+                self.assertFalse(self.button(app, "Zoom to selected object").instate(["disabled"]))
+
+                app.open_path(cleanup_path)
+                app.show_task("World Cleanup")
+                app.update()
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                rows = list(tree.get_children())
+                self.assertGreater(len(rows), 2)
+                press(app, tree, "<End>")
+                self.assertEqual(tree.selection(), (rows[-1],))
+                tree.selection_set(rows[1])
+                tree.focus(rows[1])
+                press(app, tree, "<Shift-End>")
+                self.assertEqual(tree.selection(), tuple(rows[1:]))
+                press(app, tree, "<Shift-Home>")
+                self.assertEqual(tree.selection(), tuple(rows[:2]))
+                self.assertEqual(tree.focus(), rows[1])
+                self.assertEqual(app.model.changes(), {})
+            finally:
+                app.destroy()
+
     def test_world_cleanup_override_requires_explicit_selection_and_warning(self):
         from test_es3_delete import save_text
         with tempfile.TemporaryDirectory() as directory:

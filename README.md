@@ -115,6 +115,8 @@ Every write validates the edits and checks the source hash for external changes,
 
 ## Tasks and controls
 
+In every list (Player & Supplies, Vehicles, Saved Items, Item Map, World Cleanup, Mod Manager, and the Review dialog), click a row, then press **Home** or **End** (or Ctrl+Home/Ctrl+End) to select and scroll to the first or last row shown. **End** goes into expanded groups. In World Cleanup's multi-select list, **Shift+Home** and **Shift+End** extend the selection from the focused row to the top or bottom.
+
 - **Player & Supplies:** edit verified values. **Maximize All** sets health to 100, hunger/thirst/fatigue/radiation to 0, the [fixed endpoints](#fixed-bulk-endpoints), and recognized ammunition, requested ammunition capacities, and Nuts to their configured targets. It leaves armor plates unchanged.
 - **Vehicles:** repair verified mounted components or top off verified fuel and uniquely mounted liquids; trailers are never treated as fuel tanks. **Repair & Top Off All** also applies configured targets to verified player and item consumables and sets the [fixed endpoints](#fixed-bulk-endpoints), even when there are no vehicles.
 - **Saved Items:** search and group existing instances, inspect their locations and read-only values, and edit verified fields. **Editable only** persists across launches. **Maximize All** also applies to filtered-out items and sets the [fixed endpoints](#fixed-bulk-endpoints). Unknown or ambiguous values are skipped.

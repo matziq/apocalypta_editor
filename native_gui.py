@@ -83,6 +83,43 @@ def map_player_relation(point: dict | None, player: dict | None) -> str:
             f"bearing: {bearing:.2f} deg clockwise from +Z (not compass north).")
 
 
+def tree_rows(tree) -> list[str]:
+    """Rows in display order, including the children of expanded rows."""
+    rows = []
+
+    def walk(parent):
+        for row in tree.get_children(parent):
+            rows.append(row)
+            if tree.item(row, "open"):
+                walk(row)
+
+    walk("")
+    return rows
+
+
+def jump_tree(tree, end: bool, extend: bool = False) -> str:
+    """Home/End: select the first or last shown row; Shift extends a multi-row selection."""
+    top = tree.get_children("")
+    if not top:
+        return "break"
+    if extend and str(tree.cget("selectmode")) == "extended":
+        rows = tree_rows(tree)
+        anchor = tree.focus()
+        if anchor in rows:
+            target = rows[-1] if end else rows[0]
+            first, last = sorted((rows.index(anchor), rows.index(target)))
+            tree.selection_set(rows[first:last + 1])
+            tree.see(target)
+            return "break"
+    target = top[-1] if end else top[0]
+    while end and tree.item(target, "open") and tree.get_children(target):
+        target = tree.get_children(target)[-1]
+    tree.selection_set(target)
+    tree.focus(target)
+    tree.see(target)
+    return "break"
+
+
 class ToolTip:
     def __init__(self, widget, text):
         self.widget, self.text, self.window, self.timer = widget, text, None, None
@@ -152,6 +189,11 @@ class EditorGUI(tk.Tk):
         self.group_items = tk.BooleanVar(value=True)
         self.editable_only = tk.BooleanVar(value=self.settings["editableOnly"])
         self._build()
+        for sequence, end, extend in (("<Home>", False, False), ("<End>", True, False),
+                                      ("<Control-Home>", False, False), ("<Control-End>", True, False),
+                                      ("<Shift-Home>", False, True), ("<Shift-End>", True, True)):
+            self.bind_class("Treeview", sequence,
+                            lambda event, end=end, extend=extend: jump_tree(event.widget, end, extend))
         self._theme()
         self.show_task(self.active_task)
         self._backup_warning()
@@ -1391,6 +1433,8 @@ class EditorGUI(tk.Tk):
             "1. Browse to an Apocalypter .es3 file or load the newest game slot.\n"
             "2. Choose a task and select a field, vehicle, or saved item to edit.\n"
             "3. Save changes and confirm the overwrite, or enable autosave.\n\n"
+            "In any list, Home and End jump to the first and last row "
+            "(Shift+Home/End extends a multi-row selection in World Cleanup).\n\n"
             "Opening creates a verified backup when retention is above zero. "
             "Autosave reuses the recovery point. Zero disables backups. "
             "Only verified existing fields can be edited. The item map is an uncalibrated world-coordinate plot.",
