@@ -70,5 +70,20 @@ class ParserTests(unittest.TestCase):
                     self.assertEqual(simplify(parse(source)), expected["tree"])
 
 
+class ParserStringFastPathTests(unittest.TestCase):
+    def test_strings_decode_exactly_like_json(self):
+        import json
+        for literal in ('"plain"', '""', '"caf\u00e9 \U0001f680"',
+                        '"a\\"b"', '"\\u0041\\n"', '"back\\\\slash"'):
+            with self.subTest(literal=literal):
+                tree = parse('{"a":' + literal + "}")
+                self.assertEqual(at(tree, "a").value, json.loads(literal))
+                self.assertEqual((at(tree, "a").start, at(tree, "a").end), (5, 5 + len(literal)))
+        for source, message in (('{"a":"tab\there"}', "Invalid string"), ('{"a":"open', "Unterminated string"),
+                                ('{"a":"x\\', "Unterminated string")):
+            with self.subTest(source=source), self.assertRaisesRegex(ParseError, message):
+                parse(source)
+
+
 if __name__ == "__main__":
     unittest.main()

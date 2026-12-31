@@ -165,20 +165,21 @@ class WorldTransforms:
                 and node.value not in self.ref_counts
             )
         self.containers = {}
+        car_ref_values = []
+        for candidate in self.cars:
+            candidate_refs = at(candidate.object, "es3Prefab", "refs")
+            car_ref_values.append({node.value for node in candidate_refs.props.values() if node.kind == "string"}
+                                  if candidate_refs is not None and candidate_refs.kind == "object" else set())
+        container_slots = (
+            ("3545007504786799582", "8038138322462240083", "1052945493227557322", "User-identified trailer container"),
+            ("8734799950597450027", "2086200191613234582", "7489528302310536125", "User-identified box in vehicle trunk"),
+        )
+        cars_with = {ref: sum(ref in values for values in car_ref_values) for _, _, ref, _ in container_slots}
         for car in self.cars:
             prefab = _value(at(car.object, "es3Prefab", "prefabId"))
             refs = at(car.object, "es3Prefab", "refs")
-            for prefab_id, key, ref, label in (
-                ("3545007504786799582", "8038138322462240083", "1052945493227557322", "User-identified trailer container"),
-                ("8734799950597450027", "2086200191613234582", "7489528302310536125", "User-identified box in vehicle trunk"),
-            ):
-                matching_cars = 0
-                for candidate in self.cars:
-                    candidate_refs = at(candidate.object, "es3Prefab", "refs")
-                    if candidate_refs is not None and candidate_refs.kind == "object" and any(
-                        node.kind == "string" and node.value == ref for node in candidate_refs.props.values()
-                    ):
-                        matching_cars += 1
+            for prefab_id, key, ref, label in container_slots:
+                matching_cars = cars_with[ref]
                 if (car.ref and self.ref_counts[car.ref] == 1 and prefab == prefab_id
                         and matching_cars == 1 and _value(at(refs, key)) == ref):
                     self.containers[ref] = label

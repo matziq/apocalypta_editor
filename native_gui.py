@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import math
 import os
 import re
@@ -382,6 +383,18 @@ class EditorGUI(tk.Tk):
         except (OSError, ValueError) as exc:
             self.error("Backups not pruned", exc)
 
+    @contextmanager
+    def _busy(self, message):
+        """Show a wait cursor and status while blocking work runs on the UI thread."""
+        previous = self.cget("cursor")
+        self.status_var.set(message)
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            yield
+        finally:
+            self.configure(cursor=previous)
+
     def _can_discard(self):
         if not self.model or not self.model.drafts:
             return True
@@ -467,8 +480,9 @@ class EditorGUI(tk.Tk):
         previous_settings = self.settings
         previous_path = self.path_var.get()
         try:
-            source = self.storage.open(Path(path))
-            model = EditorModel(source.content)
+            with self._busy(f"Opening {Path(path).name}..."):
+                source = self.storage.open(Path(path))
+                model = EditorModel(source.content, source.document)
             settings = self.storage.settings()
             if self.pending_autosave:
                 self.after_cancel(self.pending_autosave)
@@ -531,8 +545,9 @@ class EditorGUI(tk.Tk):
                 parent=self, default="no"):
             return False
         try:
-            result = self.storage.save(changes, confirmed=True, autosave=automatic)
-            self.model = EditorModel(self.storage.source.content)
+            with self._busy("Saving and verifying..."):
+                result = self.storage.save(changes, confirmed=True, autosave=automatic)
+                self.model = EditorModel(self.storage.source.content, self.storage.source.document)
             self.uncommitted.clear()
             self._sync_tree_values()
             warning = result["retentionWarning"]
@@ -1025,6 +1040,9 @@ class EditorGUI(tk.Tk):
 
     def _cleanup_view(self, parent):
         import es3_delete
+        if getattr(self.model, "_delete_planner", None) is None:
+            with self._busy("Checking world objects for World Cleanup..."):
+                self.model.delete_planner
         world = self.model.document.world
         bar = ttk.Frame(parent)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -1320,7 +1338,7 @@ class EditorGUI(tk.Tk):
         if self.pending_autosave:
             self.after_cancel(self.pending_autosave)
             self.pending_autosave = None
-        self.model = EditorModel(self.storage.source.content)
+        self.model = EditorModel(self.storage.source.content, self.model.document if self.model else None)
         self.uncommitted.clear()
         self.status_var.set("Drafts discarded; the saved file was not changed.")
         self.show_task(self.active_task)
@@ -1772,6 +1790,20 @@ class EditorGUI(tk.Tk):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--timing", "--smoke-test") and len(sys.argv) != 3:
+        print(f"Usage: {Path(sys.argv[0]).name} {sys.argv[1]} <save.es3>", file=sys.stderr)
+        raise SystemExit(2)
+    if len(sys.argv) == 3 and sys.argv[1] == "--timing":
+        from timing_report import report
+        text = report(Path(sys.argv[2]))
+        if sys.stdout is not None:
+            print(text)
+        else:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("Apocalypter Save Editor timing", text, parent=root)
+            root.destroy()
+        return
     if os.name == "nt":
         if len(sys.argv) == 3 and sys.argv[1] == "--smoke-test":
             path = Path(sys.argv[2])
@@ -1783,7 +1815,7 @@ def main():
                 if not zoomed:
                     raise ValueError("The smoke-test window did not start maximized.")
                 source = app.storage.open(path)
-                app.model = EditorModel(source.content)
+                app.model = EditorModel(source.content, source.document)
                 for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
                     app.show_task(task)
                     app.update()

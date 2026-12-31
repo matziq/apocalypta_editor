@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from es3_move import MOVE_PREFIX, apply_moves
 from es3_items import Item, _number, _value, inspect_items
-from es3_parser import at, parse
+from es3_parser import Node, at, parse
 from es3_scalars import Scalar, WRAPPER, inspect_scalars, serialize_fields
 from es3_vehicles import Vehicle, inspect_vehicles
 from es3_world import WorldTransforms
@@ -27,6 +27,9 @@ class Document:
     items: list[Item]
     vehicles: list[Vehicle]
     world: WorldTransforms
+    # Parsed tree and exact text it came from, so callers can reuse them instead of re-parsing.
+    tree: Node | None = field(default=None, repr=False, compare=False)
+    text: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -82,10 +85,18 @@ def inspect_document(text: str) -> Document:
                                      number.start, number.end, 0, 2147483647, name in WEAPON_AMMO))
     if not fields and not readonly:
         raise ValueError("No supported Apocalypter fields found. Open SaveGameN.es3 or SaveSettings.es3.")
-    return Document(fields, readonly, items, vehicles, world)
+    return Document(fields, readonly, items, vehicles, world, tree, text)
 
 
-def serialize_document(text: str, changes: dict) -> str:
+def serialize_document(text: str, changes: dict, document: Document | None = None) -> str:
+    return serialize_checked(text, changes, document)[0]
+
+
+def serialize_checked(text: str, changes: dict, document: Document | None = None) -> tuple[str, Document]:
+    """Apply changes and return (edited text, its re-inspected document).
+
+    document: an already inspected document of exactly this text, reused instead of parsing again.
+    """
     from es3_delete import DELETE_PREFIX, apply_deletes
     deletes = {key.removeprefix(DELETE_PREFIX) for key, value in changes.items()
                if key.startswith(DELETE_PREFIX) and value in (True, "override")}
@@ -102,11 +113,14 @@ def serialize_document(text: str, changes: dict) -> str:
     import es3_delete
     if not es3_delete.CLEANUP_WRITES_ENABLED and any(key.startswith(DELETE_PREFIX) for key in changes):
         raise ValueError(es3_delete.CLEANUP_DISABLED_REASON)
-    text = apply_moves(text, moves)
-    document = inspect_document(text)
+    moved = apply_moves(text, moves)
+    if document is None or document.text != moved:
+        document = inspect_document(moved)
+    text = moved
     result = serialize_fields(text, scalars, document.fields)
     edited = set(moves) | {key.split(":")[1] for key in scalars
                            if key.startswith(("item:", "vehicle:")) and key.count(":") >= 2}
-    result = apply_deletes(result, deletes, overrides, edited)
-    inspect_document(result)
-    return result
+    # Nothing else changed the text, so the already parsed tree is exactly this text's tree.
+    result = apply_deletes(result, deletes, overrides, edited,
+                           document.tree if result is document.text or result == document.text else None)
+    return result, inspect_document(result)

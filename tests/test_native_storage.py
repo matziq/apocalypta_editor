@@ -242,5 +242,44 @@ class NativeStorageTests(unittest.TestCase):
         self.assertEqual(list_backups(self.path), [])
 
 
+class DocumentReuseTests(unittest.TestCase):
+    def test_open_and_save_reuse_document_with_identical_bytes(self):
+        from editor_model import EditorModel
+        from es3_document import inspect_document, serialize_document
+        from test_es3_scalars import GAME
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "SaveGame1.es3"
+            path.write_bytes(GAME.encode("utf-8"))
+            source = open_source(path, 1)
+            self.assertEqual(source.document.text, GAME)
+            model = EditorModel(source.content, source.document)
+            self.assertIs(model.document, source.document)
+            field = next(f for f in model.fields if f["type"] == "int" and f.get("max", 0) > f["value"] + 1)
+            model.stage(field["id"], str(field["value"] + 1))
+            changes = model.changes()
+            expected = serialize_document(GAME, changes)
+            self.assertEqual(serialize_document(GAME, changes, source.document), expected)
+            save_source(source, changes, confirmed=True, autosave=False, backup_limit=1)
+            self.assertEqual(path.read_bytes().decode("utf-8"), expected)
+            self.assertEqual(source.document.text, expected)
+            fresh = inspect_document(expected)
+            self.assertEqual([(f.id, f.value, f.start, f.end) for f in source.document.fields],
+                             [(f.id, f.value, f.start, f.end) for f in fresh.fields])
+            stale = EditorModel(source.content, inspect_document(GAME))
+            self.assertEqual(stale.document.text, expected)
+
+    def test_timing_report_reads_only(self):
+        from test_es3_scalars import GAME
+        from timing_report import report
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "SaveGame1.es3"
+            path.write_bytes(GAME.encode("utf-8"))
+            text = report(path)
+            self.assertIn("World Cleanup planning", text)
+            self.assertIn("nothing was written", text)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["SaveGame1.es3"])
+            self.assertEqual(path.read_bytes(), GAME.encode("utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

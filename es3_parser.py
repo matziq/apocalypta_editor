@@ -13,6 +13,11 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_SIZE_TEXT = f"{MAX_BYTES // (1024 * 1024)} MiB"
 MAX_DEPTH = 150
 MAX_NODES = 4_000_000
+_SPACE = re.compile(r"[ \t\r\n]*")
+# A complete string literal (same scan as the character loop: a backslash escapes any next char).
+_STRING = re.compile(r'"[^"\\]*(?:\\[\s\S][^"\\]*)*"')
+# Literals containing these need json.loads (escapes) or must be rejected by it (control chars).
+_NEEDS_DECODE = re.compile(r'[\\\x00-\x1f]')
 _TOKEN = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null", re.ASCII)
 
 
@@ -58,8 +63,7 @@ def parse(text: str) -> Node:
 
     def space() -> None:
         nonlocal pos
-        while pos < len(text) and text[pos] in " \t\r\n":
-            pos += 1
+        pos = _SPACE.match(text, pos).end()
 
     def value(depth: int) -> Node:
         nonlocal pos, count
@@ -122,6 +126,10 @@ def parse(text: str) -> Node:
             pos += 1
             return Node("array", start, pos, items=items)
         if ch == '"':
+            literal = _STRING.match(text, pos)
+            if literal is not None and not _NEEDS_DECODE.search(text, pos, literal.end()):
+                pos = literal.end()
+                return Node("string", start, pos, value=text[start + 1:pos - 1])
             pos += 1
             while pos < len(text):
                 next_char = text[pos]

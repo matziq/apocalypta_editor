@@ -317,5 +317,28 @@ class RecordOnlyVehicleTests(unittest.TestCase):
         self.assertEqual(WorldTransforms(parse(renamed)).cars, [])
 
 
+class WhereReferenceTests(unittest.TestCase):
+    def test_where_matches_regex_reference(self):
+        import re
+        planner = DeletePlanner(save_text())
+
+        def reference(token, spans):
+            keys = []
+            for match in re.finditer(r"(?<!\d)" + re.escape(token) + r"(?!\d)", planner.text):
+                if any(s <= match.start() < e for s, e in spans):
+                    continue
+                key = next((k for (s, e), k in planner.member_spans.items() if s <= match.start() < e), "?")
+                if key not in keys:
+                    keys.append(key)
+            return ", ".join(keys[:3]) + (" and more" if len(keys) > 3 else "")
+
+        item = planner.candidates["3000000001"].group
+        spans = [(planner.elements[id(m)].start, planner.elements[id(m)].end) for m in item.members]
+        for token in ("3000000001", "300000000", "akms(Clone)9", "1111111111", "Clone", "WildWasteland", '"'):
+            for chosen in ([], spans):
+                with self.subTest(token=token, spans=bool(chosen)):
+                    self.assertEqual(planner._where(token, chosen), reference(token, chosen))
+
+
 if __name__ == "__main__":
     unittest.main()

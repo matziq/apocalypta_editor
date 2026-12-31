@@ -12,9 +12,11 @@ from field_views import describe_fields
 
 
 class EditorModel:
-    def __init__(self, content: bytes):
+    def __init__(self, content: bytes, document=None):
         self.content = content
-        self.document = inspect_document(content.decode("utf-8"))
+        text = content.decode("utf-8")
+        # Reuse a document already inspected from exactly these bytes (open or save gate).
+        self.document = document if document is not None and document.text == text else inspect_document(text)
         self.fields = describe_fields(self.document)
         self.by_id = {field["id"]: field for field in self.fields}
         self.scalars = {field.id: field for field in self.document.fields}
@@ -32,7 +34,7 @@ class EditorModel:
     def delete_planner(self):
         if getattr(self, "_delete_planner", None) is None:
             from es3_delete import DEFAULT_RADIUS, DeletePlanner
-            self._delete_planner = DeletePlanner(self.content.decode("utf-8"),
+            self._delete_planner = DeletePlanner(self.document.text, self.document.tree,
                                                  radius=getattr(self, "delete_radius", DEFAULT_RADIUS))
         return self._delete_planner
 
@@ -116,7 +118,7 @@ class EditorModel:
         if self._planner is None:
             from es3_move import MovePlanner
             from es3_parser import parse
-            self._planner = MovePlanner(parse(self.content.decode("utf-8")), None)
+            self._planner = MovePlanner(self.document.tree, None)
         return self._planner
 
     def _planner_object(self, item):

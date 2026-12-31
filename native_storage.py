@@ -6,11 +6,11 @@ import os
 import re
 import uuid
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from es3_document import inspect_document, serialize_document
+from es3_document import Document, inspect_document, serialize_checked
 from es3_parser import MAX_BYTES, MAX_SIZE_TEXT, at, decode_save_text, parse
 from storage_primitives import create_verified_backup, digest, list_backups, read_bounded
 from windows_file_safety import delete_unchanged, fingerprint, hold_unchanged, replace_file
@@ -32,6 +32,7 @@ class Source:
     load_hash: str | None = None
     load_length: int = 0
     retention_warning: str = ""
+    document: Document | None = field(default=None, repr=False, compare=False)
 
 
 def _verified(path: Path | None, length: int, expected_hash: str | None) -> bool:
@@ -92,13 +93,14 @@ def open_source(path: Path, backup_limit: int) -> Source:
     if path.suffix.lower() != ".es3" or not path.is_file():
         raise ValueError("Choose an .es3 save file.")
     content = read_bounded(path)
-    inspect_document(decode_save_text(content, path.name))
+    document = inspect_document(decode_save_text(content, path.name))
     current_hash = digest(content)
     backup = _recovery_point(path, content) if limit else None
     if digest(read_bounded(path)) != current_hash:
         raise OSError("The save changed during opening. Reopen it; no edits were enabled.")
     source = Source(path, content, current_hash, limit, backup,
                     current_hash if backup else None, len(content) if backup else 0)
+    source.document = document
     source.retention_warning = _retain(source)
     return source
 
@@ -135,7 +137,8 @@ def save_source(source: Source, changes: dict, *, confirmed: bool, autosave: boo
     original = read_bounded(source.path)
     if digest(original) != source.hash:
         raise OSError("The original changed outside the editor. Nothing was written.")
-    edited = serialize_document(original.decode("utf-8"), changes).encode("utf-8")
+    text, document = serialize_checked(original.decode("utf-8"), changes, source.document)
+    edited = text.encode("utf-8")
     if len(edited) > MAX_BYTES:
         raise ValueError(f"Edited save exceeds the {MAX_SIZE_TEXT} limit.")
     valid = _verified(source.load_backup, source.load_length, source.load_hash)
@@ -147,6 +150,7 @@ def save_source(source: Source, changes: dict, *, confirmed: bool, autosave: boo
     if backup is not None and backup != source.load_backup:
         source.load_backup, source.load_hash, source.load_length = backup, source.hash, len(original)
     _replace_content(source, edited, backup)
+    source.document = document
     source.retention_warning = _retain(source)
     date_warning = ""
     try:

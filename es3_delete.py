@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
@@ -262,13 +263,25 @@ class DeletePlanner:
         return [(node.start, node.end)]
 
     def _where(self, token: str, spans: list[tuple[int, int]]) -> str:
-        keys = []
-        for match in re.finditer(r"(?<!\d)" + re.escape(token) + r"(?!\d)", self.text):
-            if any(s <= match.start() < e for s, e in spans):
+        """Top-level keys (first three) that mention token outside spans, as digit-bounded text."""
+        if not hasattr(self, "_key_starts"):
+            ordered = sorted(self.member_spans.items())
+            self._key_starts = [s for (s, _e), _k in ordered]
+            self._key_spans = ordered
+        text, keys, pos = self.text, [], self.text.find(token)
+        while pos != -1 and len(keys) <= 3:
+            end = pos + len(token)
+            # Same matches as re.finditer(r"(?<!\d)token(?!\d)"): \d is str.isdecimal, non-overlapping.
+            if (pos and text[pos - 1].isdecimal()) or (end < len(text) and text[end].isdecimal()):
+                pos = text.find(token, pos + 1)
                 continue
-            key = next((k for (s, e), k in self.member_spans.items() if s <= match.start() < e), "?")
-            if key not in keys:
-                keys.append(key)
+            if not any(s <= pos < e for s, e in spans):
+                j = bisect_right(self._key_starts, pos) - 1
+                (start, stop), key = self._key_spans[j] if j >= 0 else ((0, 0), "?")
+                key = key if start <= pos < stop else "?"
+                if key not in keys:
+                    keys.append(key)
+            pos = text.find(token, end) if token else -1
         return ", ".join(keys[:3]) + (" and more" if len(keys) > 3 else "")
 
     def _group(self, root: SavedObject) -> Group:
@@ -439,7 +452,7 @@ def _prefab_refs(node: Node | None) -> set[str]:
     return {v.value for v in refs.props.values() if v.kind == "string" and v.value}
 
 
-def apply_deletes(text: str, refs, overrides=(), edited=()) -> str:
+def apply_deletes(text: str, refs, overrides=(), edited=(), tree: Node | None = None) -> str:
     """Delete each chosen group (entries, own records, owned mod keys); verify or raise.
 
     refs: group root references. overrides: refs whose overridable protections the user approved.
@@ -449,7 +462,7 @@ def apply_deletes(text: str, refs, overrides=(), edited=()) -> str:
         return text
     if not CLEANUP_WRITES_ENABLED:
         raise ValueError(CLEANUP_DISABLED_REASON)
-    tree = parse(text)
+    tree = tree if tree is not None else parse(text)
     # Staging enforces the chosen radius; the write re-checks at the minimum radius as a floor.
     planner = DeletePlanner(text, tree, MIN_RADIUS)
     groups: dict[int, Group] = {}
