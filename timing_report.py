@@ -27,6 +27,7 @@ def stage_timings(path: Path) -> list[tuple[str, float]]:
     document = timed("Inspect (parse + fields, items, vehicles)", lambda: inspect_document(text))
     model = timed("Editor model (reuses the opened document)", lambda: EditorModel(content, document))
     timed("World Cleanup planning", lambda: model.delete_planner)
+    timed("World Cleanup radius change (150)", lambda: model.set_delete_radius(150))
     timed("Item Map move planning", lambda: model.move_planner)
     timed("Save gate: serialize + re-inspect (in memory)", lambda: serialize_checked(text, {}, document))
     return rows

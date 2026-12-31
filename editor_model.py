@@ -46,7 +46,8 @@ class EditorModel:
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
             raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.delete_radius = radius
-        self._delete_planner = None
+        if getattr(self, "_delete_planner", None) is not None:
+            self._delete_planner.set_radius(radius)
         planner = self.delete_planner
         dropped = []
         for ref in self.staged_deletes():

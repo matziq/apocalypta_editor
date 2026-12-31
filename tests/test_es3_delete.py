@@ -1,4 +1,5 @@
 import json
+import re
 import unittest
 from unittest.mock import patch
 
@@ -184,6 +185,38 @@ class DeleteTests(unittest.TestCase):
             self.assertEqual(result[node.start:node.end], text[old.start:old.end])
         self.assertEqual(apply_deletes(text, []), text)
 
+    def test_delete_save_parses_result_once_and_matches_fresh_inspection(self):
+        import es3_delete
+        import es3_document
+        text = save_text()
+        expected = apply_deletes(text, ["2000000001"])
+        parsed = []
+
+        def counting(source):
+            parsed.append(source)
+            return parse(source)
+
+        with patch.object(es3_delete, "parse", counting), patch.object(es3_document, "parse", counting):
+            result, document = es3_document.serialize_checked(text, {DELETE_PREFIX + "2000000001": True})
+        self.assertEqual(result, expected)
+        self.assertEqual(parsed.count(result), 1)
+        fresh = inspect_document(result)
+        for name in ("fields", "readonly", "items", "vehicles", "tree", "text"):
+            self.assertEqual(getattr(document, name), getattr(fresh, name), name)
+
+    def test_reduced_haystack_counts_like_the_full_text(self):
+        text = ('{"a(Clone)1":"x a(Clone)1a(Clone)1 a(Clone)12","b":"a(Clone)1","c":1}"a(Clone)1"2'
+                '"p%28Clone%291","q":"p%28Clone%291p%28Clone%291" + "r\\\\u0028s"a(Clone)1')
+        planner = DeletePlanner.__new__(DeletePlanner)
+        planner.text, planner._runs, planner._haystacks = text, None, {}
+        for needle in ("a(Clone)1", "a(Clone)12", "p%28Clone%291", "+ ", "\\\\u0028", 'a(Clone)1"', "x", ""):
+            with self.subTest(needle=needle):
+                hay = planner._haystack(needle)
+                self.assertEqual(hay.count(needle), text.count(needle))
+                pattern = re.compile(re.escape(needle) + r"(?!\d)")
+                self.assertEqual(len(pattern.findall(hay)), len(pattern.findall(text)))
+        self.assertLess(len(planner._haystack("a(Clone)1")), len(text))
+
     def test_apocapocket_url_encoded_slot_reference_protects_item(self):
         # Regression: v2.0.14 deleted quick-slot weapons because Apocapocket stores "%28Clone%29".
         data = json.loads(save_text())
@@ -252,6 +285,22 @@ class PlayerRadiusTests(unittest.TestCase):
         model.set_delete_radius(1000)
         self.assertEqual(model.staged_deletes(), set())
         self.assertIn("Within 1000 units", model.delete_planner.reason("2000000001"))
+
+    def test_radius_change_matches_a_fresh_planner(self):
+        def view(planner):
+            return {ref: (c.kind, c.reason, c.hard, c.soft, c.root_ref, c.record_key,
+                          None if c.group is None else (c.group.keys, c.group.hard, c.group.soft,
+                                                        tuple(m.ref for m in c.group.members)))
+                    for ref, c in planner.candidates.items()}
+
+        planner = self.planner_with((60, 0, 79.9))
+        for radius in (25, 100, 150, 5000, 100):
+            with self.subTest(radius=radius):
+                planner.set_radius(radius)
+                self.assertEqual(view(planner), view(self.planner_with((60, 0, 79.9), radius=radius)))
+        with self.assertRaises(ValueError):
+            planner.set_radius(24.9)
+        self.assertEqual(planner.radius, 100)
 
 
 class CleanupDisabledTests(unittest.TestCase):

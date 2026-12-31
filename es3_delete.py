@@ -14,7 +14,7 @@ import math
 import re
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from es3_parser import Node, at, parse
 from es3_modstate import MERCHANTS_KEY, PATROL_KEY, read_mod_state
@@ -212,11 +212,15 @@ class DeletePlanner:
             if isinstance(parent, SavedObject):
                 self.children.setdefault(id(parent), []).append(obj)
         self._groups: dict[int, Group] = {}
+        self._base_groups: dict[int, Group] = {}
+        self._runs: list[str] | None = None
+        self._haystacks: dict[str, str] = {}
         self.candidates: dict[str, Candidate] = {}
         for obj in self.objects:
             if obj.source not in ("array", "record") or not isinstance(obj.ref, str) or obj.ref in self.candidates:
                 continue
             self.candidates[obj.ref] = self._judge(obj)
+        self._runs, self._haystacks = None, {}
 
     def _own_record(self, obj: SavedObject) -> tuple[Node | None, bool]:
         record = at(self.tree, obj.name)
@@ -254,6 +258,24 @@ class DeletePlanner:
                 return parent
             obj = parent
 
+    def _haystack(self, needle: str) -> str:
+        """A shorter text with exactly the same occurrences of needle as self.text.
+
+        A needle without '"' cannot span two quote-free runs, so the runs that contain one of its anchors,
+        joined by '"', keep its non-overlapping count; each run is still followed by '"' or the end, so a
+        trailing (?!\\d) check matches the same way. Other needles use the full text.
+        """
+        if '"' in needle:
+            return self.text
+        anchor = next((a for a in ("(Clone)", "%", "+", "\\") if a in needle), None)
+        if anchor is None:
+            return self.text
+        if anchor not in self._haystacks:
+            if self._runs is None:
+                self._runs = self.text.split('"')
+            self._haystacks[anchor] = '"'.join(run for run in self._runs if anchor in run)
+        return self._haystacks[anchor]
+
     def _safe_name_spans(self, name: str) -> list[tuple[int, int]]:
         """Mentions proven harmless when the object is gone (verified from WildWasteland.dll)."""
         node = self.tree.props.get(MERCHANTS_KEY)
@@ -287,6 +309,8 @@ class DeletePlanner:
     def _group(self, root: SavedObject) -> Group:
         if id(root) in self._groups:
             return self._groups[id(root)]
+        if id(root) in self._base_groups:
+            return self._with_radius(self._base_groups[id(root)])
         members, queue = [], [root]
         while queue:
             obj = queue.pop()
@@ -373,12 +397,13 @@ class DeletePlanner:
             for obj in members:
                 name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
                 allowed = spans + self._safe_name_spans(obj.name)
-                plain_out = self.text.count(obj.name) - sum(self.text.count(obj.name, s, e) for s, e in allowed)
-                if plain_out and len(name_pattern.findall(self.text)) - sum(
+                plain_out = self._haystack(obj.name).count(obj.name) - sum(
+                    self.text.count(obj.name, s, e) for s, e in allowed)
+                if plain_out and len(name_pattern.findall(self._haystack(obj.name))) - sum(
                         len(name_pattern.findall(self.text, s, e)) for s, e in allowed):
                     block(f"Deleting this would leave {self._where(obj.name, spans)} naming a missing object ({obj.name}).")
                     break
-                if any(self.text.count(form) - sum(self.text.count(form, s, e) for s, e in spans)
+                if any(self._haystack(form).count(form) - sum(self.text.count(form, s, e) for s, e in spans)
                        for form in _encoded_names(obj.name)):
                     block(f"Deleting this would break your Apocapocket quick slot or another mod list that names {obj.name}.")
                     break
@@ -406,14 +431,30 @@ class DeletePlanner:
             soft.append("You have sat in this vehicle (Patrols marks it as the player's).")
         if self.patrol_text and any(m.name in self.patrol_text for m in members):
             soft.append("Apocapatrol lists it as a patrol car; the mod logs \"not found\" and retires it.")
-        distance = self.distance(root)
-        if distance is None:
+        if self.distance(root) is None:
             block("Deleting this could remove something right next to you: the player's or this object's saved position cannot be read.")
-        elif distance < self.radius:
-            soft.append(f"Within {self.radius:g} units of the player horizontally ({distance:.0f}).")
-        group = Group(root, tuple(members), tuple(dict.fromkeys(keys)), hard, tuple(soft))
-        self._groups[id(root)] = group
+        base = Group(root, tuple(members), tuple(dict.fromkeys(keys)), hard, tuple(soft))
+        self._base_groups[id(root)] = base
+        return self._with_radius(base)
+
+    def _with_radius(self, base: Group) -> Group:
+        """Add the radius protection (the only radius-dependent part) to a radius-independent group."""
+        if id(base.root) in self._groups:
+            return self._groups[id(base.root)]
+        distance = self.distance(base.root)
+        group = (replace(base, soft=base.soft + (f"Within {self.radius:g} units of the player horizontally "
+                                                 f"({distance:.0f}).",))
+                 if distance is not None and distance < self.radius else base)
+        self._groups[id(base.root)] = group
         return group
+
+    def set_radius(self, radius: float) -> None:
+        """Change the protection radius; same result as a new planner, without rescanning the save."""
+        if not MIN_RADIUS <= radius <= MAX_RADIUS:
+            raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
+        self.radius = float(radius)
+        self._groups = {}
+        self.candidates = {ref: self._judge(candidate.obj) for ref, candidate in self.candidates.items()}
 
     def _judge(self, obj: SavedObject) -> Candidate:
         array = self.array_of[id(obj)]
@@ -457,9 +498,15 @@ def apply_deletes(text: str, refs, overrides=(), edited=(), tree: Node | None = 
 
     refs: group root references. overrides: refs whose overridable protections the user approved.
     """
+    return apply_deletes_checked(text, refs, overrides, edited, tree)[0]
+
+
+def apply_deletes_checked(text: str, refs, overrides=(), edited=(),
+                          tree: Node | None = None) -> tuple[str, Node | None]:
+    """apply_deletes, also returning the verification parse of the result (None if nothing was deleted)."""
     refs, overrides, edited = set(refs), set(overrides), set(edited)
     if not refs:
-        return text
+        return text, None
     if not CLEANUP_WRITES_ENABLED:
         raise ValueError(CLEANUP_DISABLED_REASON)
     tree = tree if tree is not None else parse(text)
@@ -503,4 +550,4 @@ def apply_deletes(text: str, refs, overrides=(), edited=(), tree: Node | None = 
     left = Counter(_ID.findall(result))
     if any(left[i] for m in members.values() for i in (m.ref, m.transform_id)):
         raise ValueError("A deleted object is still referenced; nothing was written.")
-    return result
+    return result, check

@@ -40,8 +40,9 @@ class ReadOnly:
     section: str = "player"
 
 
-def inspect_document(text: str) -> Document:
-    tree = parse(text)
+def inspect_document(text: str, tree: Node | None = None) -> Document:
+    """tree: parse(text) if the caller already has it (it must be the parse of exactly this text)."""
+    tree = tree if tree is not None else parse(text)
     fields, scalar_readonly = inspect_scalars(text, tree)
     readonly: list[Scalar | ReadOnly] = list(scalar_readonly)
     globals_node = at(tree, "global")
@@ -100,7 +101,7 @@ def serialize_checked(text: str, changes: dict, document: Document | None = None
 
     document: an already inspected document of exactly this text, reused instead of parsing again.
     """
-    from es3_delete import DELETE_PREFIX, apply_deletes
+    from es3_delete import DELETE_PREFIX, apply_deletes_checked
     deletes = {key.removeprefix(DELETE_PREFIX) for key, value in changes.items()
                if key.startswith(DELETE_PREFIX) and value in (True, "override")}
     overrides = {key.removeprefix(DELETE_PREFIX) for key, value in changes.items()
@@ -124,6 +125,7 @@ def serialize_checked(text: str, changes: dict, document: Document | None = None
     edited = set(moves) | {key.split(":")[1] for key in scalars
                            if key.startswith(("item:", "vehicle:")) and key.count(":") >= 2}
     # Nothing else changed the text, so the already parsed tree is exactly this text's tree.
-    result = apply_deletes(result, deletes, overrides, edited,
-                           document.tree if result is document.text or result == document.text else None)
-    return result, inspect_document(result)
+    result, checked = apply_deletes_checked(result, deletes, overrides, edited,
+                                            document.tree if result is document.text or result == document.text else None)
+    # The round-trip gate inspects the edited text; a deletion's verification parse of exactly it is reused.
+    return result, inspect_document(result, checked)
