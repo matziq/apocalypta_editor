@@ -56,12 +56,15 @@ def inspect_document(text: str) -> Document:
         if not supported_money:
             reasons.append(("Money", "This Money record is not a uniquely represented integer; preserved unchanged."))
         reasons.extend((
-            ("Sanity", "The active gameplay FSM clamps 0 to 100, but inspected saves also contain negative values; behavior with insanity disabled has not been verified."),
-            ("PlayerHealth", "A separate saved health copy; its load precedence relative to Player.Health has not been verified."),
+            ("Sanity", "This Sanity record is not a plain float; preserved unchanged."),
+            ("PlayerHealth", "This PlayerHealth record is not a plain float; preserved unchanged."),
             *((name, "Game-slot copy only. Edit the verified per-key setting in SaveSettings.es3; duplicate scopes are not synchronized.")
               for name in ("automatic_gearbox", "autoclutch", "normalizeinput")),
         ))
+        editable = {entry.id for entry in fields}
         for name, reason in reasons:
+            if f"global.{name}" in editable:
+                continue
             node = at(data, name)
             saved = node.implicit if node is not None and node.implicit is not None else at(node, "value")
             if saved is not None and saved.kind in ("number", "boolean"):

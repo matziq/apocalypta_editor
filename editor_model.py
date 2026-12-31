@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
-from bulk_actions import all_vehicles, maximize_items, maximize_player, stage_vehicle, top_off_consumables
+from bulk_actions import (all_vehicles, maximize_items, maximize_player, stage_fixed_targets, stage_vehicle,
+                          top_off_consumables)
 from es3_document import inspect_document
 from es3_scalars import _validate
 from field_views import describe_fields
@@ -204,7 +205,9 @@ class EditorModel:
     def maximize_items(self, targets: Mapping[str, int]) -> dict:
         items = [{"fieldIds": [field.id for field in item.fields], "readOnlyFields": item.readonly}
                  for item in self.document.items]
-        return maximize_items(items, self.fields, self.read, self._write, self._validate_target, targets)
+        result = maximize_items(items, self.fields, self.read, self._write, self._validate_target, targets)
+        result["staged"] += stage_fixed_targets(self.fields, self.read, self._write, self._validate_target)["staged"]
+        return result
 
     def vehicle_action(self, vehicle_id: str | None, action: str, targets: Mapping[str, int]) -> dict:
         vehicles = [{"id": vehicle.id, "name": vehicle.name,
@@ -217,6 +220,9 @@ class EditorModel:
             consumables = top_off_consumables(self.fields, self.read, self._write, self._validate_target, targets)
             result["staged"] += consumables["staged"]
             result["skippedInvalid"] += consumables["skippedInvalid"]
+            fixed = stage_fixed_targets(self.fields, self.read, self._write, self._validate_target)
+            result["staged"] += fixed["staged"]
+            result["skippedInvalid"] += len(fixed["skipped"])
             return result
         vehicle = next((entry for entry in vehicles if entry["id"] == vehicle_id), None)
         if vehicle is None:

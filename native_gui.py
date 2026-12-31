@@ -600,7 +600,7 @@ class EditorGUI(tk.Tk):
         frame.rowconfigure(2, weight=1)
         ttk.Label(frame, text=task, style="Task.TLabel", font="TkHeadingFont").grid(row=0, column=0, sticky="w")
         notes = {
-            "Player & Supplies": "Edit verified player values. Maximize leaves armor and unverified capacities unchanged.",
+            "Player & Supplies": "Edit verified player values. Maximize sets Health to 100, Armor to 250, Hunger, Fatigue and Sanity to 0, and leaves plates and unverified capacities unchanged.",
             "Vehicles": "Repair and top off verified components and fuel. Trailer fuel is excluded.",
             "Saved Items": "Select an existing item to inspect editable fields and known location evidence.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",

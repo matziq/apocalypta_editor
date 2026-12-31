@@ -34,13 +34,44 @@ def liquid_target(field: Mapping[str, Any], targets: Mapping[str, int]) -> float
     return float(format(field["max"] * targets["liquids"] / 100, ".12g"))
 
 
+# Fixed endpoints applied by Maximize All (both tabs) and Repair & Top Off All, independent of targets.
+FIXED_TARGETS = {
+    "Player.Health": 100, "global.PlayerHealth": 100, "Ammo.armor": 250,
+    "Ammo.ammo_battery_capacity": 100,
+    "global.Hunger": 0, "global.Fatigue": 0, "global.Sanity": 0,
+}
+
+
+def stage_fixed_targets(fields: Sequence[Mapping[str, Any]], read: Callable, write: Callable,
+                        validate: Callable) -> dict[str, Any]:
+    """Stage FIXED_TARGETS on the fields present; invalid drafts are kept, not overwritten."""
+    result = {"staged": 0, "skipped": []}
+    for field in fields:
+        target = FIXED_TARGETS.get(field["id"])
+        if target is None:
+            continue
+        current = read(field)
+        if current["invalid"]:
+            result["skipped"].append(field["label"])
+            continue
+        try:
+            validate(field, target)
+        except ValueError:
+            result["skipped"].append(field["label"])
+            continue
+        if float(current["value"]) != target:
+            write(field, target)
+            result["staged"] += 1
+    return result
+
+
 def maximize_player(fields: Sequence[Mapping[str, Any]], read: Callable, write: Callable,
                     validate: Callable, targets: Mapping[str, int]) -> dict[str, Any]:
     checked_targets(targets)
-    result = {"staged": 0, "skipped": []}
+    result = stage_fixed_targets(fields, read, write, validate)
     for field in fields:
         identifier = field["id"]
-        if field["section"] != "player" or identifier == "Ammo.armor":
+        if field["section"] != "player" or identifier in FIXED_TARGETS:
             continue
         if identifier.endswith("_capacity") and not field.get("topOffConsumable"):
             continue

@@ -10,6 +10,7 @@ from pathlib import Path
 from tkinter import ttk
 from unittest.mock import patch
 
+from es3_document import serialize_document
 from native_gui import EditorGUI, main, map_item_kind, map_player_relation, newest_save_slot
 from native_theme import PALETTES, THEME_LABELS
 from test_es3_items import fixture
@@ -343,7 +344,7 @@ class NativeGuiTests(unittest.TestCase):
                 self.button(app, "Maximize All").invoke()
                 self.assertEqual(app.model.changes()["Ammo.ammo_9mm"], 999)
                 self.assertEqual(app.model.changes()["Ammo.ammo_22caliber_capacity"], 999)
-                self.assertNotIn("Ammo.armor", app.model.changes())
+                self.assertEqual(app.model.changes()["Ammo.armor"], 250)
                 original = path.read_bytes()
                 app.change_font(-10)
                 self.assertEqual(path.read_bytes(), original)
@@ -1055,13 +1056,21 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
-    def test_ammo_capacity_targets_apply_through_both_bulk_buttons(self):
+    def test_ammo_capacity_and_fixed_targets_apply_through_all_bulk_buttons(self):
         extra = (',"ammo_9mm_capacity":{"__type":"int"10}'
                 ',"ammo_20gauge_capacity":{"__type":"int"11}'
                 ',"ammo_arrow_capacity":{"__type":"int"12}'
-                ',"ammo_battery_capacity":{"__type":"int"13}')
-        original = GAME.replace('"ammo_9mm":{"__type":"int"12}',
-                               '"ammo_9mm":{"__type":"int"12}' + extra).encode("utf-8")
+                ',"ammo_battery_capacity":{"__type":"int"0}')
+        survival = ('\r\n "global":{"__type":"ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass","value":{"objs":{'
+                    '"Hunger":{"__type":"float","value":-22},"Fatigue":{"__type":"float","value":-100},'
+                    '"Thirst":{"__type":"float","value":5},"Sanity":{"__type":"float","value":-3.5},'
+                    '"PlayerHealth":{"__type":"float","value":40}}}},')
+        text = (GAME.replace('"ammo_9mm":{"__type":"int"12}', '"ammo_9mm":{"__type":"int"12}' + extra)
+                .replace('"armor":{"__type":"float"0}', '"armor":{"__type":"float"124.4989}')
+                .replace('\r\n "unknown"', survival + '\r\n "unknown"'))
+        original = text.encode("utf-8")
+        fixed = {"global.PlayerHealth": 100, "Ammo.armor": 250,
+                 "Ammo.ammo_battery_capacity": 100, "global.Hunger": 0, "global.Fatigue": 0, "global.Sanity": 0}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "SaveGame1.es3"
@@ -1073,18 +1082,36 @@ class NativeGuiTests(unittest.TestCase):
                app.settings = app.storage.update_settings(
                    {"targets": {"ammo": 777, "consumables": 555, "nuts": 12345, "liquids": 50}})
                for task, button in (("Player & Supplies", "Maximize All"),
+                                    ("Saved Items", "Maximize All"),
                                     ("Vehicles", "Repair & Top Off All")):
-                   app.show_task(task)
-                   self.button(app, button).invoke()
-                   changes = app.model.changes()
-                   for kind in ("22caliber", "9mm", "20gauge", "arrow"):
-                       self.assertEqual(changes[f"Ammo.ammo_{kind}_capacity"], 777)
-                   self.assertNotIn("Ammo.ammo_battery_capacity", changes)
-                   self.assertNotIn("Ammo.armor", changes)
-                   app.model.drafts.clear()
+                   with self.subTest(task=task):
+                       app.show_task(task)
+                       self.button(app, button).invoke()
+                       changes = app.model.changes()
+                       if task != "Saved Items":
+                           for kind in ("22caliber", "9mm", "20gauge", "arrow"):
+                               self.assertEqual(changes[f"Ammo.ammo_{kind}_capacity"], 777)
+                       self.assertEqual({key: changes[key] for key in fixed}, fixed)
+                       self.assertIs(type(changes["Ammo.ammo_battery_capacity"]), int)
+                       self.assertNotIn("Player.Health", changes)
+                       app.model.drafts.clear()
+               app.model.drafts.clear()
+               app.model.stage("global.Sanity", "-1")
+               app.show_task("Player & Supplies")
+               self.button(app, "Maximize All").invoke()
+               self.assertEqual(app.model.drafts["global.Sanity"], "-1")
+               app.model.drafts.clear()
                self.assertEqual(path.read_bytes(), original)
             finally:
                app.destroy()
+        edited = serialize_document(text, fixed)
+        for before, after in (('"float"124.4989', '"float"250'), ('"int"0}', '"int"100}'),
+                              ('"value":-22', '"value":0'), ('"value":-100', '"value":0'),
+                              ('"value":-3.5', '"value":0'), ('"value":40', '"value":100')):
+            self.assertIn(after, edited)
+            self.assertNotIn(before, edited)
+        self.assertIn('"float"1e2', edited)
+        self.assertEqual(serialize_document(edited, fixed), edited)
 
     def test_selected_vehicle_actions_target_only_its_verified_parts(self):
         with tempfile.TemporaryDirectory() as directory:

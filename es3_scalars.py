@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from es3_parser import Node, at, parse
@@ -43,6 +43,20 @@ class Scalar:
     minimum: int | float | None = None
     maximum: int | float | None = None
     top_off: bool = False
+    # The saved value is outside the editor range but correctly typed and finite; it may only be
+    # replaced by an in-range value (bulk fixed targets or a manual edit).
+    out_of_range: bool = False
+
+
+# Fixed bulk targets whose correctly typed, finite out-of-range saved values may be reset.
+RESETTABLE = frozenset({
+    "Player.Health", "Ammo.armor", "Ammo.ammo_battery_capacity",
+    "global.Hunger", "global.Thirst", "global.Fatigue", "global.Radiation",
+    "global.Sanity", "global.PlayerHealth",
+})
+OPTIONAL_GLOBALS = ("Sanity", "PlayerHealth")
+# Editor limit matching the requested bulk Armor endpoint; not a verified game maximum.
+ARMOR_MAX = 250
 
 
 def _value(node: Node | None) -> Any:
@@ -74,9 +88,13 @@ def inspect_scalars(text: str, tree: Node | None = None) -> tuple[list[Scalar], 
         if kind != "bool" and (
             not math.isfinite(entry.value)
             or (kind == "int" and not entry.value.is_integer())
-            or entry.value < minimum or entry.value > maximum
         ):
             readonly.append(entry)
+        elif kind != "bool" and (entry.value < minimum or entry.value > maximum):
+            if identifier in RESETTABLE:
+                editable.append(replace(entry, out_of_range=True))
+            else:
+                readonly.append(entry)
         else:
             editable.append(entry)
 
@@ -86,7 +104,7 @@ def inspect_scalars(text: str, tree: Node | None = None) -> tuple[list[Scalar], 
     ammo = at(tree, "Ammo")
     if _value(at(ammo, "__type")) == WRAPPER:
         ammo_data = at(ammo, "value", "objs")
-        add("Ammo.armor", at(ammo_data, "armor"), "float", 0, 100)
+        add("Ammo.armor", at(ammo_data, "armor"), "float", 0, ARMOR_MAX)
         for name in AMMO_NAMES:
             target = not name.endswith("_capacity") or name in AMMO_TARGET_CAPACITIES
             add(f"Ammo.{name}", at(ammo_data, name), "int", 0, 2147483647, target)
@@ -95,6 +113,13 @@ def inspect_scalars(text: str, tree: Node | None = None) -> tuple[list[Scalar], 
         data = at(globals_node, "value", "objs")
         for name in ("Hunger", "Thirst", "Fatigue", "Radiation"):
             add(f"global.{name}", at(data, name), "float", 0, 100)
+        for name in OPTIONAL_GLOBALS:
+            # Only a plain, unambiguous float record is editable; anything else stays read-only.
+            node = at(data, name)
+            if (node is not None and _value(at(node, "__type")) == "float"
+                    and (node.implicit is None) != (at(node, "value") is None)
+                    and (node.implicit or at(node, "value")).kind == "number"):
+                add(f"global.{name}", node, "float", 0, 100)
         money = at(data, "Money")
         money_value = money.implicit if money is not None and money.implicit is not None else at(money, "value")
         if (_value(at(money, "__type")) == "int" and money_value is not None

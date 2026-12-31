@@ -37,10 +37,16 @@ class ScalarTests(unittest.TestCase):
             serialize_scalars(GAME, {"unknown": 1})
         text = GAME.replace('"float"1e2', '"float"101')
         fields, readonly = inspect_scalars(text)
-        self.assertEqual(readonly[0].id, "Player.Health")
-        self.assertNotIn("Player.Health", [field.id for field in fields])
+        self.assertEqual(readonly, [])
+        self.assertTrue(next(field for field in fields if field.id == "Player.Health").out_of_range)
+        self.assertEqual(serialize_scalars(text, {"Player.Health": 100}), GAME.replace('"float"1e2', '"float"100'))
         with self.assertRaises(ValueError):
-            serialize_scalars(text, {"Player.Health": 100})
+            serialize_scalars(text, {"Player.Health": 101})
+        text = GAME.replace('"ammo_9mm":{"__type":"int"12}', '"ammo_9mm":{"__type":"int"-3}')
+        fields, readonly = inspect_scalars(text)
+        self.assertEqual([field.id for field in readonly], ["Ammo.ammo_9mm"])
+        with self.assertRaises(ValueError):
+            serialize_scalars(text, {"Ammo.ammo_9mm": 5})
 
     def test_synthetic_golden_outputs(self):
         cases = [

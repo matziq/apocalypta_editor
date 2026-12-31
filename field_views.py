@@ -42,9 +42,15 @@ SWITCH_HELP = {
 def _help(identifier, scalar):
     effect = SWITCH_HELP.get(identifier)
     if identifier == "Player.Health":
-        effect = "Player health; 100 is the editor's healthy endpoint. The separate global health copy is unchanged."
+        effect = "Player health; 100 is the editor's healthy endpoint. Bulk actions also set the separate global health copy."
+    elif identifier == "global.PlayerHealth":
+        effect = ("A separate saved health copy; bulk actions set it to 100 with Player.Health. "
+                  "Its load precedence relative to Player.Health has not been verified.")
+    elif identifier == "global.Sanity":
+        effect = ("Saved insanity amount (0 is sane), as the Wild Wasteland mod reads it; bulk actions reset it to 0. "
+                  "Behavior of negative saved values is not verified.")
     elif identifier == "Ammo.armor":
-        effect = "Saved armor amount. Bulk actions leave it unchanged and do not grant armor plates."
+        effect = "Saved armor amount. Bulk actions set it to 250 and do not grant armor plates. 250 is an editor limit, not a verified game maximum."
     elif identifier == "global.Money":
         effect = "Nuts currency. The 1,000,000 maximum is an editor safety limit, not a verified game maximum."
     elif identifier.startswith("Ammo.ammo_"):
@@ -70,6 +76,10 @@ def _help(identifier, scalar):
         effect = "Count in this verified flashlight battery pack; no pack is created."
     elif identifier.startswith("weaponsAmmoInGun."):
         effect = "Loaded-round counter for this weapon type, not a specific weapon instance."
+    if getattr(scalar, "out_of_range", False):
+        effect = (f"{effect} " if effect else "") + (
+            f"The saved value {scalar.value:g} is outside the editor range; bulk actions reset it, "
+            "and you can enter an in-range value.")
     range_text = ("Boolean: true or false." if scalar.type == "bool" else
                   f"{'Whole numbers' if scalar.type == 'int' else 'Numbers'} from {scalar.minimum} to {scalar.maximum}.")
     return f"{effect} {range_text}" if effect else range_text

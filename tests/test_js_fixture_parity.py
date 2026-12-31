@@ -7,6 +7,15 @@ from pathlib import Path
 
 from es3_document import inspect_document, serialize_document
 
+# Intentional deviations from the frozen JavaScript oracle (fixed bulk endpoints, v2.0.23):
+# correctly typed finite out-of-range values of resettable fields are editable (in-range values only),
+# plain float global.Sanity/global.PlayerHealth are fields instead of read-only values, and Armor allows 0-250.
+NEW_FIELDS = {"global.Sanity", "global.PlayerHealth"}
+
+
+def _deviates(field):
+    return field.out_of_range or field.id in NEW_FIELDS
+
 
 class FixtureParityTests(unittest.TestCase):
     def test_frozen_synthetic_oracle(self):
@@ -47,6 +56,16 @@ class FixtureParityTests(unittest.TestCase):
                     return document
 
                 if case.get("rejected"):
+                    try:
+                        document = inspect_document(case["text"]) if case["operation"] == "serialize" else None
+                    except (ValueError, RecursionError):
+                        document = None
+                    deviating = {field.id for field in document.fields if _deviates(field)} if document else set()
+                    if deviating and set(case["changes"]) <= deviating:
+                        result = execute()
+                        self.assertEqual({f.id: f.value for f in inspect_document(result).fields
+                                          if f.id in case["changes"]}, case["changes"])
+                        continue
                     with self.assertRaises((ValueError, RecursionError)):
                         execute()
                 else:
@@ -54,8 +73,11 @@ class FixtureParityTests(unittest.TestCase):
                     if case["operation"] == "serialize":
                         self.assertEqual(actual, case["output"])
                         continue
-                    fields = [[field.id, field.type, field.value, field.minimum, field.maximum, field.top_off]
-                              for field in actual.fields]
+                    # The Armor editor limit was raised from 100 to 250 for the fixed bulk endpoint.
+                    fields = [[field.id, field.type, field.value, field.minimum,
+                               100 if field.id == "Ammo.armor" and field.maximum == 250 else field.maximum,
+                               field.top_off]
+                              for field in actual.fields if not _deviates(field)]
                     self.assertEqual(fields, case["fields"])
                     self.assertEqual(len(actual.items), len(case["items"]))
                     for item, expected in zip(actual.items, case["items"], strict=True):

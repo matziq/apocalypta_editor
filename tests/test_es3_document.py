@@ -7,11 +7,24 @@ from test_es3_items import fixture
 
 
 class DocumentTests(unittest.TestCase):
-    def test_only_readonly_global_is_supported_without_editing(self):
-        text = '{"global":{"__type":"ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass","value":{"objs":{"Sanity":{"__type":"float","value":-5}}}}}'
+    def test_out_of_range_sanity_is_resettable_only_to_range(self):
+        text = '{"global":{"__type":"ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass","value":{"objs":{"Sanity":{"__type":"float","value":-5},"PlayerHealth":{"__type":"float","value":100}}}}}'
         document = inspect_document(text)
-        self.assertEqual([field.id for field in document.readonly], ["global.Sanity"])
+        sanity = next(field for field in document.fields if field.id == "global.Sanity")
+        self.assertTrue(sanity.out_of_range)
+        self.assertEqual(document.readonly, [])
         self.assertEqual(serialize_document(text, {}), text)
+        self.assertEqual(serialize_document(text, {"global.Sanity": 0}), text.replace('"value":-5', '"value":0'))
+        for value in (-5, -1, 101):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                serialize_document(text, {"global.Sanity": value})
+
+    def test_unusual_sanity_and_player_health_records_stay_readonly(self):
+        text = ('{"global":{"__type":"ES3PlayMaker.PMDataWrapper,Assembly-CSharp-firstpass","value":{"objs":'
+                '{"Sanity":{"__type":"int","value":-5},"PlayerHealth":{"__type":"float","value":true}}}}}')
+        document = inspect_document(text)
+        self.assertEqual(sorted(field.id for field in document.readonly), ["global.PlayerHealth", "global.Sanity"])
+        self.assertEqual(document.fields, [])
         with self.assertRaises(ValueError):
             serialize_document(text, {"global.Sanity": 0})
 

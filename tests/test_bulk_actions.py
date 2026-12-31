@@ -1,6 +1,7 @@
 import unittest
 
-from bulk_actions import all_vehicles, checked_targets, maximize_items, maximize_player, stage_vehicle, top_off_consumables
+from bulk_actions import (all_vehicles, checked_targets, maximize_items, maximize_player, stage_fixed_targets,
+                          stage_vehicle, top_off_consumables)
 from oracle_support import javascript_result
 
 
@@ -95,7 +96,7 @@ class BulkTests(unittest.TestCase):
     def test_bulk_actions_match_javascript_on_synthetic_records(self):
         fields = [
             {"id": "Player.Health", "section": "player", "label": "Health", "value": 20, "max": 100},
-            {"id": "Ammo.armor", "section": "player", "label": "Armor", "value": 13, "max": 100},
+            {"id": "Ammo.armor", "section": "player", "label": "Armor", "value": 13, "max": 250},
             {"id": "Ammo.ammo_22caliber_capacity", "section": "player", "label": "22 capacity", "value": 22, "max": 2147483647, "topOffConsumable": True},
             {"id": "Ammo.ammo_battery_capacity", "section": "player", "label": "Battery capacity", "value": 10, "max": 2147483647},
             {"id": "global.Money", "section": "player", "label": "Nuts", "value": 100, "max": 1000000},
@@ -134,10 +135,32 @@ class BulkTests(unittest.TestCase):
             "vehicles": run(lambda r, w, v: all_vehicles(vehicles, fields, r, w, v, targets)),
             "items": run(lambda r, w, v: maximize_items(items, fields, r, w, v, targets)),
         }
+        # Deliberate change from the JavaScript oracle: fixed Armor and Battery capacity endpoints.
+        expected["player"]["writes"].update({"Ammo.armor": 250, "Ammo.ammo_battery_capacity": 100})
+        expected["player"]["result"]["staged"] += 2
         self.assertEqual(actual, expected)
-        self.assertNotIn("Ammo.armor", actual["player"]["writes"])
-        self.assertNotIn("Ammo.ammo_battery_capacity", actual["player"]["writes"])
         self.assertNotIn("vehicle:2:fuel", actual["vehicles"]["writes"])
+
+    def test_fixed_targets_reset_out_of_range_keep_invalid_drafts_and_no_ops(self):
+        fields = [
+            {"id": "Player.Health", "label": "Health", "value": 100.0},
+            {"id": "global.PlayerHealth", "label": "Global health", "value": 40.0},
+            {"id": "Ammo.armor", "label": "Armor", "value": 124.4989},
+            {"id": "Ammo.ammo_battery_capacity", "label": "Battery capacity", "value": 0},
+            {"id": "global.Hunger", "label": "Hunger", "value": -22.0},
+            {"id": "global.Fatigue", "label": "Fatigue", "value": -100.0},
+            {"id": "global.Sanity", "label": "Sanity", "value": 7.5},
+            {"id": "global.Thirst", "label": "Thirst", "value": 50.0},
+        ]
+        drafts = {"global.Sanity": {"invalid": True}}
+        writes = {}
+        result = stage_fixed_targets(
+            fields, lambda f: drafts.get(f["id"], {"invalid": False, "value": f["value"]}),
+            lambda f, value: writes.__setitem__(f["id"], value), lambda f, value: None)
+        self.assertEqual(writes, {"global.PlayerHealth": 100, "Ammo.armor": 250,
+                                  "Ammo.ammo_battery_capacity": 100, "global.Hunger": 0, "global.Fatigue": 0})
+        self.assertIs(type(writes["Ammo.ammo_battery_capacity"]), int)
+        self.assertEqual(result, {"staged": 5, "skipped": ["Sanity"]})
 
 
 if __name__ == "__main__":
