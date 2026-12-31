@@ -1,4 +1,4 @@
-"""Read-only decoding of mod save data that identifies the player's own vehicles.
+"""Read-only decoding of mod save data for ownership and deletion checks.
 
 Formats verified from the decompiled WildWasteland.dll (Wild Wasteland 2):
 - ``WildWasteland.Perks.Merchants.v1`` is JSON; ``lastCar`` is the name of the car the
@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -21,7 +22,47 @@ from es3_parser import Node, at
 
 PATROL_KEY = "Apocapatrol.Patrol"
 MERCHANTS_KEY = "WildWasteland.Perks.Merchants.v1"
+CLEANUP_KEY = "WildWasteland.CleanupProtected"
+MAGAZINES_KEY = "Apocaunloader.Magazines"
 _PATROL_MAGIC, _PATROL_VERSION, _CREW_MAGIC = 1129271361, 14, 844252247
+
+
+def cleanup_history(tree: Node) -> dict[str, Node]:
+    """SaveCleanup uses these names only to exclude matching live objects from cleanup."""
+    record = at(tree, CLEANUP_KEY)
+    kind, names = at(record, "__type"), at(record, "value")
+    if (record is None or set(record.props) != {"__type", "value"} or record.implicit is not None
+            or kind.value != "System.String[],mscorlib" or names.kind != "array"
+            or any(node.kind != "string" for node in names.items)):
+        return {}
+    return {node.value: node for node in names.items}
+
+
+def magazine_history(tree: Node) -> set[str]:
+    """Recognize v1 per-gun keys, not inventory slots. Unknown ledger layouts stay blocked."""
+    record = at(tree, MAGAZINES_KEY)
+    kind, value = at(record, "__type"), at(record, "value")
+    if (record is None or set(record.props) != {"__type", "value"} or record.implicit is not None
+            or kind.value != "string" or value.kind != "string"):
+        return set()
+    header, *lines = value.value.split("\n")
+    if header != MAGAZINES_KEY + "|1":
+        return set()
+    claimed, guns = set(), set()
+    for line in lines:
+        if re.fullmatch(r"C\|[a-zA-Z0-9_]+", line) and line[2:] not in claimed:
+            claimed.add(line[2:])
+            continue
+        match = re.fullmatch(r"M\|((?:[a-zA-Z0-9_.~-]|%[0-9a-fA-F]{2})+)\|([a-zA-Z0-9_]+)\|([0-9]{1,10})\|([01])", line)
+        if not match:
+            return set()
+        name, weapon, rounds, hammer = match.groups()
+        if (name in guns or weapon not in claimed or int(rounds) > 2147483647
+                or (int(rounds) == 0 and hammer == "1")):
+            return set()
+        guns.add(name)
+    return guns
+
 
 # PatrolPersistence.ReadCar field order (version 14): s=string, f=float, b=bool, i=int32.
 _CAR_FIELDS = (

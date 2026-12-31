@@ -23,6 +23,7 @@ class EditorModel:
         self.scalars = {field.id: field for field in self.document.fields}
         self.drafts: dict[str, str | bool | tuple] = {}
         self._planner = None
+        self._delete_planner = None
 
     def stage(self, identifier: str, value: str | bool) -> None:
         if identifier not in self.by_id or self.by_id[identifier]["type"] in ("move", "delete"):
@@ -33,7 +34,7 @@ class EditorModel:
 
     @property
     def delete_planner(self):
-        if getattr(self, "_delete_planner", None) is None:
+        if self._delete_planner is None:
             from es3_delete import DEFAULT_RADIUS, DeletePlanner
             self._delete_planner = DeletePlanner(self.document.text, self.document.tree,
                                                  radius=getattr(self, "delete_radius", DEFAULT_RADIUS))
@@ -46,7 +47,7 @@ class EditorModel:
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
             raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.delete_radius = radius
-        if getattr(self, "_delete_planner", None) is not None:
+        if self._delete_planner is not None:
             self._delete_planner.set_radius(radius)
         planner = self.delete_planner
         dropped = []
@@ -82,7 +83,7 @@ class EditorModel:
             if root in done or self.drafts.get(DELETE_PREFIX + root) in (True, "override"):
                 continue
             member_refs = {m.ref for m in candidate.group.members}
-            edited = any(key.startswith((f"item:{r}:", f"vehicle:{r}:", f"move:{r}"))
+            edited = any(key.startswith((f"item:{r}:", f"vehicle:{r}:")) or key == f"move:{r}"
                          for key in self.drafts for r in member_refs)
             if edited:
                 refused.append(f"{name}: reset its other edits first.")
@@ -112,8 +113,10 @@ class EditorModel:
 
     def marked_for_deletion(self, ref: str) -> bool:
         """Whether this object is deleted at save (itself or as part of a marked group)."""
-        candidate = self.delete_planner.candidates.get(ref)
-        return candidate is not None and candidate.root_ref in self.staged_deletes()
+        if self._delete_planner is None:
+            return False
+        candidate = self._delete_planner.candidates.get(ref)
+        return candidate is not None and self.drafts.get(f"delete:{candidate.root_ref}") in (True, "override")
 
     @property
     def move_planner(self):
@@ -132,6 +135,8 @@ class EditorModel:
         return obj
 
     def move_reason(self, item) -> str | None:
+        if self.marked_for_deletion(item.object.ref):
+            return "Unmark this object for deletion first."
         obj = self._planner_object(item)
         return "This item is not a saved world item." if obj is None else self.move_planner.reason(obj)
 
@@ -203,22 +208,30 @@ class EditorModel:
     def maximize_player(self, targets: Mapping[str, int]) -> dict:
         return maximize_player(self.fields, self.read, self._write, self._validate_target, targets)
 
+    def _bulk_fields(self):
+        if not self.staged_deletes():
+            return self.fields
+        return [field for field in self.fields
+                if not field["id"].startswith(("item:", "vehicle:"))
+                or not self.marked_for_deletion(field["id"].split(":", 2)[1])]
+
     def maximize_items(self, targets: Mapping[str, int]) -> dict:
         items = [{"fieldIds": [field.id for field in item.fields], "readOnlyFields": item.readonly}
                  for item in self.document.items]
-        result = maximize_items(items, self.fields, self.read, self._write, self._validate_target, targets)
+        result = maximize_items(items, self._bulk_fields(), self.read, self._write, self._validate_target, targets)
         result["staged"] += stage_fixed_targets(self.fields, self.read, self._write, self._validate_target)["staged"]
         return result
 
     def vehicle_action(self, vehicle_id: str | None, action: str, targets: Mapping[str, int]) -> dict:
+        fields = self._bulk_fields()
         vehicles = [{"id": vehicle.id, "name": vehicle.name,
                      "fieldIds": [field.id for field in vehicle.fields]}
                     for vehicle in self.document.vehicles]
         if vehicle_id is None:
             if action != "both":
                 raise ValueError("Select a vehicle.")
-            result = all_vehicles(vehicles, self.fields, self.read, self._write, self._validate_target, targets)
-            consumables = top_off_consumables(self.fields, self.read, self._write, self._validate_target, targets)
+            result = all_vehicles(vehicles, fields, self.read, self._write, self._validate_target, targets)
+            consumables = top_off_consumables(fields, self.read, self._write, self._validate_target, targets)
             result["staged"] += consumables["staged"]
             result["skippedInvalid"] += consumables["skippedInvalid"]
             fixed = stage_fixed_targets(self.fields, self.read, self._write, self._validate_target)
@@ -228,4 +241,4 @@ class EditorModel:
         vehicle = next((entry for entry in vehicles if entry["id"] == vehicle_id), None)
         if vehicle is None:
             raise ValueError("Select a valid vehicle.")
-        return stage_vehicle(vehicle, self.fields, action, self.read, self._write, self._validate_target, targets)
+        return stage_vehicle(vehicle, fields, action, self.read, self._write, self._validate_target, targets)

@@ -168,6 +168,35 @@ class DeleteTests(unittest.TestCase):
         model.unstage_deletes(["6000000001"])
         self.assertEqual(model.changes(), {})
 
+    def test_marked_vehicle_and_cargo_are_skipped_by_bulk_edits(self):
+        from bulk_actions import DEFAULT_TARGETS
+        data = json.loads(save_text())
+        data["Player"]["value"]["objs"]["Health"] = {"__type": "float", "value": 75}
+        car = data["newGOArray_Cars"]["value"]["array"][0]
+        data[car["name"]] = {"__type": WRAPPER, "value": {"objs": {
+            "owner": {"_ES3Ref": car["_ES3Ref"]}, "Liquid": {"__type": "float", "value": 2},
+            "LiquidCapacity": {"__type": "float", "value": 20}}}}
+        bandage = data["newGOArray_Items"]["value"]["array"][1]
+        bandage["components"][0]["parent"] = {"_ES3Ref": car["transformID"]}
+        text = json.dumps(data)
+        model = EditorModel(text.encode())
+        self.assertEqual(model.stage_deletes([bandage["_ES3Ref"]], override=True), (1, []))
+        model.maximize_items(DEFAULT_TARGETS)
+        model.vehicle_action(None, "both", DEFAULT_TARGETS)
+        self.assertEqual(model.changes(), {"delete:8000000001": "override", "Player.Health": 100})
+        self.assertFalse(inspect_document(serialize_document(text, model.changes())).vehicles)
+
+    def test_moves_and_deletions_are_mutually_exclusive(self):
+        from test_es3_move import move_save
+        model = EditorModel(move_save().encode())
+        ammo = model.document.items[0]
+        self.assertEqual(model.stage_deletes([ammo.object.ref]), (1, []))
+        with self.assertRaisesRegex(ValueError, "Unmark"):
+            model.stage_move(ammo)
+        model.unstage_deletes([ammo.object.ref])
+        model.stage_move(ammo)
+        self.assertEqual(model.stage_deletes([ammo.object.ref])[0], 0)
+
     def test_delete_removes_entry_and_own_record_only(self):
         text = save_text()
         result = apply_deletes(text, ["2000000001", "3000000001"])
@@ -225,6 +254,49 @@ class DeleteTests(unittest.TestCase):
         planner = DeletePlanner(json.dumps(data, indent=1))
         self.assertIn("Apocapocket quick slot", planner.reason("3000000001"))
         self.assertIsNone(planner.reason("2000000001"))
+
+    def test_cleanup_history_and_magazine_ledger_are_protected_not_live_references(self):
+        data = json.loads(save_text())
+        car = data["newGOArray_Cars"]["value"]["array"][0]
+        part = obj("crossbow(Clone)14", "8100000001", "8100000002", parent=car["transformID"])
+        data["newGOArray_Items"]["value"]["array"].append(part)
+        history = "WildWasteland.CleanupProtected"
+        ledger = "Apocaunloader.Magazines"
+        data[history] = {"__type": "System.String[],mscorlib",
+                         "value": ["older(Clone)1", part["name"], "bandage_1(Clone)8"]}
+        encoded = "crossbow%28Clone%2914"
+        data[ledger] = {"__type": "string", "value": f"{ledger}|1\nC|crossbow\nM|{encoded}|crossbow|12|0"}
+        text = json.dumps(data, indent=1)
+        planner = DeletePlanner(text)
+        self.assertTrue(planner.candidates["3000000001"].overridable)
+        self.assertTrue(planner.candidates["8100000001"].overridable)
+        self.assertIn("Wild Wasteland", planner.reason("8000000001"))
+        self.assertIn("crossbow(Clone)14", planner.reason("8000000001"))
+        with self.assertRaisesRegex(ValueError, "Wild Wasteland"):
+            apply_deletes(text, ["3000000001"])
+        result = apply_deletes(text, ["8000000001"], overrides={"8000000001"})
+        before, after = parse(text), parse(result)
+        for key in (history, ledger):
+            a, b = before.props[key], after.props[key]
+            self.assertEqual(text[a.start:a.end], result[b.start:b.end])
+        self.assertEqual(WorldTransforms(after).cars, [])
+        self.assertNotIn(part["name"], [item.name for item in WorldTransforms(after).items])
+        self.assertIn("bandage_1(Clone)8", [item.name for item in WorldTransforms(after).items])
+
+        for key, record in (
+            ("Apocapocket.Slots", {"__type": "string", "value": f"3|Weapon|{encoded}"}),
+            ("UnknownMod", {"__type": "string", "value": part["name"]}),
+            (history, {"__type": "unknown", "value": [part["name"]]}),
+            (history, {"__type": "System.String[],mscorlib", "value": ["owner=" + part["name"]]}),
+            (ledger, {"__type": "string", "value": data[ledger]["value"].replace("|1\n", "|2\n")}),
+            (ledger, {"__type": "string", "value": f"{ledger}|1\nM|{encoded}|crossbow|12|0"}),
+            (ledger, {"__type": "string", "value": data[ledger]["value"] + "\nM|bad%ZZ|crossbow|1|0"}),
+        ):
+            with self.subTest(key=key, record=record):
+                unsafe = json.dumps({**data, key: record})
+                self.assertIsNotNone(DeletePlanner(unsafe).candidates["8000000001"].hard)
+                with self.assertRaises(ValueError):
+                    apply_deletes(unsafe, ["8000000001"], overrides={"8000000001"})
 
     def test_delete_every_array_member_and_refusals_write_nothing(self):
         text = save_text()

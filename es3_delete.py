@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from es3_parser import Node, at, parse
-from es3_modstate import MERCHANTS_KEY, PATROL_KEY, read_mod_state
+from es3_modstate import MAGAZINES_KEY, MERCHANTS_KEY, cleanup_history, magazine_history, read_mod_state
 from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
@@ -202,6 +202,8 @@ class DeletePlanner:
         self.player_in_car = not (in_car is None or in_car_value is not None and in_car_value.kind == "number"
                                   and in_car_value.value == 0)
         self.mods = read_mod_state(self.tree)
+        self.cleanup_names = cleanup_history(self.tree)
+        self.magazine_names = magazine_history(self.tree)
         self.patrol_text = self.mods.patrol_text
         self.member_spans = {(s.start, s.end): key for key, s in self.tree.props.items()}
         self.children: dict[int, list[SavedObject]] = {}
@@ -278,11 +280,14 @@ class DeletePlanner:
 
     def _safe_name_spans(self, name: str) -> list[tuple[int, int]]:
         """Mentions proven harmless when the object is gone (verified from WildWasteland.dll)."""
+        spans = []
+        entry = self.cleanup_names.get(name)
+        if entry is not None:
+            spans.append((entry.start, entry.end))
         node = self.tree.props.get(MERCHANTS_KEY)
-        if (node is None or name != self.mods.last_car
-                or self.text.count(name, node.start, node.end) != 1):
-            return []
-        return [(node.start, node.end)]
+        if node is not None and name == self.mods.last_car and self.text.count(name, node.start, node.end) == 1:
+            spans.append((node.start, node.end))
+        return spans
 
     def _where(self, token: str, spans: list[tuple[int, int]]) -> str:
         """Top-level keys (first three) that mention token outside spans, as digit-bounded text."""
@@ -393,6 +398,8 @@ class DeletePlanner:
             inner = set().union(*(self.inner[id(m)] for m in members))
             if any(self.parent_counts[i] - inside[i] for i in inner):
                 block("Deleting this would leave other objects attached to nothing: they hang on a reference it shares with other objects.")
+        if any(obj.name in self.cleanup_names for obj in members):
+            soft.append("Wild Wasteland lists this object or its contents as protected from automatic cleanup.")
         if hard is None:
             for obj in members:
                 name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
@@ -401,11 +408,20 @@ class DeletePlanner:
                     self.text.count(obj.name, s, e) for s, e in allowed)
                 if plain_out and len(name_pattern.findall(self._haystack(obj.name))) - sum(
                         len(name_pattern.findall(self.text, s, e)) for s, e in allowed):
-                    block(f"Deleting this would leave {self._where(obj.name, spans)} naming a missing object ({obj.name}).")
+                    block(f"Deleting this would leave {self._where(obj.name, allowed)} naming a missing object ({obj.name}).")
                     break
-                if any(self._haystack(form).count(form) - sum(self.text.count(form, s, e) for s, e in spans)
-                       for form in _encoded_names(obj.name)):
-                    block(f"Deleting this would break your Apocapocket quick slot or another mod list that names {obj.name}.")
+                for form in _encoded_names(obj.name):
+                    outside = self._haystack(form).count(form) - sum(self.text.count(form, s, e) for s, e in spans)
+                    if form in self.magazine_names:
+                        ledger = self.tree.props[MAGAZINES_KEY]
+                        # Discount just the exact magazine key, never a second mention in a quick slot.
+                        if self.text.count(f"M|{form}|", ledger.start, ledger.end) == 1:
+                            outside -= 1
+                            soft.append(f"Includes {obj.name} with saved per-weapon ammo history.")
+                    if outside:
+                        block(f"Deleting this would break your Apocapocket quick slot or another mod list that names {obj.name}.")
+                        break
+                if hard:
                     break
         if self.array_of.get(id(root)) in ("newGOArray_Cars", RECORD_ONLY):
             if self.player_in_car:
@@ -467,12 +483,14 @@ class DeletePlanner:
             hard = "Deleting this could break whatever it is attached to: that parent cannot be uniquely identified."
             return Candidate(obj, array, kind, hard, hard=hard)
         group = self._group(root)
-        soft = group.soft
+        hard, soft = group.hard, group.soft
         if root is not obj:
             soft = (f"Attached to {root.name}; the whole group is deleted together.",) + soft
-        reason = group.hard or ("; ".join(soft) if soft else None)
+            if hard:
+                hard = f"Part of {root.name}. {hard}"
+        reason = hard or ("; ".join(soft) if soft else None)
         record_key = obj.name if obj.name in group.keys else None
-        return Candidate(obj, array, kind, reason, record_key, group.hard, soft, group)
+        return Candidate(obj, array, kind, reason, record_key, hard, soft, group)
 
     def distance(self, obj: SavedObject) -> float | None:
         """Horizontal X/Z distance from the saved player, in world units (height ignored)."""

@@ -908,6 +908,10 @@ class NativeGuiTests(unittest.TestCase):
                 app.show_task("Saved Items")
                 app.update()
                 tree = app.tree
+                self.assertFalse(app.group_items.get())
+                self.assertTrue(all(row.startswith("item|") for row in tree.get_children()))
+                app.group_items.set(True)
+                app._refresh_tree()
                 rows = tree_rows(tree)
                 self.assertGreater(len(rows), len(tree.get_children()))
                 press(app, tree, "<End>")
@@ -998,6 +1002,217 @@ class NativeGuiTests(unittest.TestCase):
                     tree.event_generate("<Button-3>", x=30, y=tree.winfo_height() - 2)
                     popup.assert_not_called()
                 self.assertFalse(app.model.changes())
+            finally:
+                app.destroy()
+
+    def test_vehicle_and_item_header_sort_is_numeric_and_survives_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            path.write_text(synthetic_vehicle_save(), encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.editable_only.set(False)
+                for task in ("Vehicles", "Saved Items"):
+                    app.show_task(task)
+                    tree = app.tree
+                    first, second = tree.get_children()
+                    tree.selection_set(first)
+                    tree.set(first, "value", "10")
+                    tree.set(second, "value", "2")
+                    for column, ascending in (("#0", (first, second) if task == "Vehicles" else (second, first)),
+                                              ("value", (second, first)), ("location", (first, second))):
+                        with self.subTest(task=task, column=column):
+                            app.tk.call(tree.heading(column, "command"))
+                            self.assertEqual(tree.get_children(), ascending)
+                            self.assertTrue(tree.heading(column, "text").endswith("\u25b2"))
+                            app.tk.call(tree.heading(column, "command"))
+                            self.assertEqual(tree.get_children(), ascending[::-1])
+                            self.assertEqual(tree.selection(), (first,))
+                    app.filter_var.set("Clone")
+                    app._refresh_tree()
+                    self.assertEqual(tree.heading("location", "text"), "Source/Notes \u25bc")
+                    self.assertEqual(tree.get_children(), (second, first))
+                    self.assertEqual(tree.selection(), (first,))
+                app.group_items.set(True)
+                app._refresh_tree()
+                self.assertEqual((tree.parent(second), tree.parent(first)), tree.get_children())
+                app.tk.call(tree.heading("value", "command"))
+                self.assertTrue(tree.parent(first))
+                self.assertTrue(tree.parent(second))
+                app.show_task("Vehicles")
+                self.assertEqual(app.tree.heading("location", "text"), "Source/Notes \u25bc")
+                self.assertFalse(app.model.changes())
+            finally:
+                app.destroy()
+
+    def test_vehicle_and_item_delete_share_group_warning_unmark_and_save_refresh(self):
+        from test_es3_delete import obj, save_text
+        data = json.loads(save_text())
+        car = data["newGOArray_Cars"]["value"]["array"][0]
+        data["newGOArray_Items"]["value"]["array"].append(
+            obj("wheel(Clone)22", "8200000001", "8200000002", parent=car["transformID"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = json.dumps(data).encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.settings["autosave"] = False
+                app.editable_only.set(False)
+                app.show_task("Vehicles")
+                vehicle_row = app.tree.get_children()[0]
+                app.tree.selection_set(vehicle_row)
+                app.update()
+                with patch("native_gui.messagebox.askyesno", return_value=False) as ask:
+                    self.button(app, "Delete selected...").invoke()
+                    self.assertEqual(ask.call_args.kwargs["default"], "no")
+                    self.assertIn(car["name"], ask.call_args.args[1])
+                    self.assertIn("wheel(Clone)22", ask.call_args.args[1])
+                self.assertFalse(app.model.changes())
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Delete selected...").invoke()
+                self.assertEqual(app.model.changes(), {"delete:8000000001": "override"})
+                app.show_task("Saved Items")
+                part_row = "item|" + next(i.id for i in app.model.document.items if i.object.ref == "8200000001")
+                app.group_items.set(True)
+                app._refresh_tree()
+                app.tk.call(app.tree.heading("value", "command"))
+                bandage = "item|item:3000000001:1"
+                self.assertEqual(app.tree.get_children(app.tree.parent(bandage))[-1], bandage)
+                app.tree.selection_set(part_row)
+                app.update()
+                self.button(app, "Unmark selected").invoke()
+                self.assertFalse(app.model.changes())
+                with patch("native_gui.messagebox.askyesno", return_value=True) as ask, \
+                        patch("native_gui.messagebox.showerror", side_effect=AssertionError):
+                    self.button(app, "Delete selected...").invoke()
+                    self.assertIn(car["name"], ask.call_args.args[1])
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertTrue(app.save())
+                app.update()
+                self.assertFalse(app.tree.exists(part_row))
+                app.show_task("Vehicles")
+                self.assertFalse(app.tree.exists(vehicle_row))
+                self.assertTrue(any(b.read_bytes() == original for b in root.glob("*.original.bak")))
+            finally:
+                app.destroy()
+
+    def test_protected_confirmation_pauses_and_resumes_pending_autosave(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = save_text().encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("Vehicles")
+                app.settings["autosave"] = True
+                app.model.stage("item:3000000001:1:Quantity", "7")
+                app.schedule_autosave()
+                self.assertIsNotNone(app.pending_autosave)
+                for confirm in (False, True):
+                    def review(title, message, **options):
+                        self.assertIsNone(app.pending_autosave)
+                        self.assertIn("Autosave is ON", message)
+                        self.assertEqual(options["default"], "no")
+                        return confirm
+
+                    with patch("native_gui.messagebox.askyesno", side_effect=review):
+                        self.assertEqual(app._toggle_deletion("8000000001"), confirm)
+                    self.assertIsNotNone(app.pending_autosave)
+                    self.assertEqual(app.model.marked_for_deletion("8000000001"), confirm)
+                    self.assertEqual(path.read_bytes(), original)
+                app.after_cancel(app.pending_autosave)
+                app._autosave()
+                self.assertFalse(app.model.document.vehicles)
+                bandage = json.loads(path.read_bytes())["bandage_1(Clone)8"]["value"]["objs"]
+                self.assertEqual(bandage["Quantity"]["value"], 7)
+            finally:
+                app.destroy()
+
+    def test_map_delete_uses_current_row_and_never_targets_player_or_blocked_items(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            data = json.loads(save_text())
+            data["Player"]["value"]["objs"]["Health"] = {"__type": "float", "value": 75}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.settings["autosave"] = False
+                app.show_task("Item Map")
+                tree = self.descendant(app.task_frame, "Treeview")
+                button = self.button(app, "Delete selected...")
+                self.assertTrue(button.instate(["disabled"]))
+                tree.selection_set("player")
+                app.update()
+                self.assertTrue(button.instate(["disabled"]))
+                tree.selection_set("2")
+                app.update()
+                with patch("native_gui.messagebox.showerror") as error, patch("native_gui.messagebox.askyesno") as ask:
+                    button.invoke()
+                    self.assertIn("ModLog", error.call_args.args[1])
+                    ask.assert_not_called()
+                tree.selection_set("1")
+                app.update()
+                with patch("native_gui.messagebox.askyesno", return_value=True) as ask, \
+                        patch("native_gui.messagebox.showerror", side_effect=AssertionError):
+                    button.invoke()
+                    self.assertIn("bandage_1(Clone)8", ask.call_args.args[1])
+                    self.assertEqual(app.model.changes(), {"delete:3000000001": True})
+                    self.button(app, "Unmark selected").invoke()
+                    self.assertFalse(app.model.changes())
+                    button.invoke()
+                    self.assertTrue(app.save())
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                self.assertNotIn("bandage_1(Clone)8", [tree.item(r, "text") for r in tree.get_children()])
+                self.assertTrue(self.button(app, "Delete selected...").instate(["disabled"]))
+            finally:
+                app.destroy()
+
+    def test_cleanup_status_filter_ignores_protected_in_a_blocked_reason(self):
+        from test_es3_delete import save_text
+        data = json.loads(save_text())
+        data["WildWasteland.CleanupProtected"] = {"__type": "unrecognized", "value": ["ammo(Clone)11"]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("World Cleanup")
+                self.assertEqual(app.model.stage_deletes(["2000000001"]), (1, []))
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                tree = self.descendant(app.task_frame, "Treeview")
+                search = self.descendant(app.task_frame, "TEntry")
+                for query, status in ((" ProTected ", "Protected"), ("Blocked", "Blocked"), ("can delete", "Can delete"),
+                                      ("marked", "Marked"), ("Marked for deletion", "Marked")):
+                    search.delete(0, "end")
+                    search.insert(0, query)
+                    self.assertTrue(tree.get_children())
+                    self.assertTrue(all(tree.set(r, "status").startswith(status) for r in tree.get_children()))
+                search.delete(0, "end")
+                search.insert(0, "CleanupProtected")
+                self.assertEqual(set(tree.get_children()), {"5000000001", "6000000001"})
+                self.assertIn("box(Clone)10", tree.set("6000000001", "status"))
             finally:
                 app.destroy()
 
@@ -1461,7 +1676,7 @@ class NativeGuiTests(unittest.TestCase):
                 self.assertEqual(app.active_task, "Saved Items")
                 self.assertEqual(app.status_var.get(), "SaveGame1.es3 is open; no unsaved changes.")
                 self.assertEqual(app.tree.selection(), ("item|" + item_id,))
-                self.assertTrue(app.tree.item(app.tree.parent("item|" + item_id), "open"))
+                self.assertEqual(app.tree.parent("item|" + item_id), "")
                 self.assertFalse(app.editable_only.get())
                 self.assertEqual(app.filter_var.get(), "")
                 self.assertEqual(app.model.changes(), {})
