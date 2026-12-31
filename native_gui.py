@@ -1409,7 +1409,7 @@ class EditorGUI(tk.Tk):
         resolved = [(item, point) for item, point in positioned if point is not None]
         player = world.position(world.player_transform)
         summary = (f"{len(resolved)} items resolved; {len(objects) - len(resolved)} unresolved. "
-                   + ("Player position resolved." if player else "Player position unresolved; zoom unavailable."))
+                   + ("Player position resolved." if player else "Player position unresolved; player zoom unavailable."))
         ttk.Label(parent, text=summary).grid(row=0, column=0, sticky="w")
         points = [point for _, point in resolved] + ([player] if player is not None else [])
         # Normalize before subtracting so even opposite near-limit coordinates cannot overflow.
@@ -1421,7 +1421,7 @@ class EditorGUI(tk.Tk):
         fit_center = (min(xs) + span_x / 2, min(zs) + span_z / 2)
         zoom_level = 0
         zoom_center = fit_center
-        player_view = False
+        close_up = False
         map_panes = ttk.Panedwindow(parent, orient="horizontal")
         parent.rowconfigure(1, weight=0)
         parent.rowconfigure(3, weight=1)
@@ -1462,9 +1462,13 @@ class EditorGUI(tk.Tk):
         zoom_bar.grid(row=2, column=0, sticky="w", pady=(8, 0))
 
         def fit_map():
-            nonlocal zoom_level, zoom_center, player_view
-            zoom_level, zoom_center, player_view = 0, fit_center, False
+            nonlocal zoom_level, zoom_center, close_up
+            zoom_level, zoom_center, close_up = 0, fit_center, False
             draw()
+
+        def selected_point():
+            selection = tree.selection()
+            return rows[selection[0]][1] if selection else None
 
         def zoom(step):
             nonlocal zoom_level, zoom_center
@@ -1472,24 +1476,26 @@ class EditorGUI(tk.Tk):
                 fit_map()
                 return
             if zoom_level == 0:
-                row = rows.get(str(selected_index["value"]))
-                if row is not None and row[1] is not None:
-                    zoom_center = (row[1]["x"] / unit, row[1]["z"] / unit)
+                point = selected_point()
+                if point is not None:
+                    zoom_center = (point["x"] / unit, point["z"] / unit)
             zoom_level = max(0, min(6, zoom_level + step))
             draw()
 
-        def zoom_to_player():
-            nonlocal zoom_level, zoom_center, player_view
-            if player is not None:
-                zoom_level, player_view = 3, True
-                zoom_center = (player["x"] / unit, player["z"] / unit)
+        def zoom_to(point, level=3):
+            nonlocal zoom_level, zoom_center, close_up
+            if point is not None:
+                zoom_level, close_up = level, True
+                zoom_center = (point["x"] / unit, point["z"] / unit)
                 draw()
 
         zoom_in = ttk.Button(zoom_bar, text="Zoom in", command=lambda: zoom(1))
         zoom_out = ttk.Button(zoom_bar, text="Zoom out", command=lambda: zoom(-1))
         fit_button = ttk.Button(zoom_bar, text="Fit map", command=fit_map)
-        player_button = ttk.Button(zoom_bar, text="Zoom to player", command=zoom_to_player)
-        for button in (zoom_in, zoom_out, fit_button, player_button):
+        player_button = ttk.Button(zoom_bar, text="Zoom to player", command=lambda: zoom_to(player))
+        object_button = ttk.Button(zoom_bar, text="Zoom to selected object",
+                                   command=lambda: zoom_to(selected_point(), max(3, zoom_level)))
+        for button in (zoom_in, zoom_out, fit_button, player_button, object_button):
             button.pack(side="left", padx=(0, 5))
         if player is None:
             player_button.state(["disabled"])
@@ -1635,6 +1641,8 @@ class EditorGUI(tk.Tk):
             selection = tree.selection()
             if selection:
                 select_item("player" if selection[0] == "player" else int(selection[0]))
+            else:
+                object_button.state(["disabled"])
 
         def select_from_plot(index):
             if not tree.exists(str(index)):
@@ -1697,6 +1705,7 @@ class EditorGUI(tk.Tk):
             zoom_in.state(["!disabled"] if points and zoom_level < 6 else ["disabled"])
             zoom_out.state(["!disabled"] if zoom_level else ["disabled"])
             fit_button.state(["!disabled"] if zoom_level else ["disabled"])
+            object_button.state(["!disabled"] if selected_point() is not None else ["disabled"])
             tree.tag_configure("player", background=self.colors["accent"], foreground=self.colors["entry"])
             tree.tag_configure("player-owned", background=self.colors["head"], foreground=self.colors["ink"])
             canvas.delete("all")
@@ -1709,7 +1718,7 @@ class EditorGUI(tk.Tk):
             short_side = min(usable_width, usable_height)
             span = max(span_x * (short_side / usable_width),
                        span_z * (short_side / usable_height), 1 / unit)
-            if player_view:
+            if close_up:
                 span = min(span, 1280 / unit)
             span /= 2 ** zoom_level
             # Viewport half-extents in normalized world units, inset so a whole marker
