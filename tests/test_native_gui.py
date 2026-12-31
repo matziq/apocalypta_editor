@@ -772,13 +772,25 @@ class NativeGuiTests(unittest.TestCase):
             try:
                 app.update()
                 self.button(app, "Settings").invoke()
-                self.assertEqual(app.tree.get_children(), ())
-                self.assertIn("SaveGame1.es3 has no game settings", guidance())
+                self.assertIn("Read-only preview", guidance())
+                self.assertEqual(float(app.tree.set("preview|FOV", "value")), 60)
+                app.tree.selection_set("preview|FOV")
+                app.update()
+                self.assertEqual(Path(app.path_var.get()), world)
+                self.assertFalse(app.model.changes())
+                self.assertEqual(list(root.glob("SaveSettings.es3.*.original.bak")), [])
+                self.assertIn("Open SaveSettings.es3", guidance())
+                app.filter_var.set("not a setting")
+                app._refresh_tree()
+                self.assertFalse(app.tree.get_children())
+                app.filter_var.set("field of view")
+                app._refresh_tree()
+                self.assertTrue(app.tree.exists("preview|FOV"))
                 self.button(app, "Open SaveSettings.es3").invoke()
                 app.update()
                 self.assertEqual(Path(app.path_var.get()), settings)
                 self.assertEqual(app.active_task, "Settings")
-                self.assertTrue(app.tree.get_children())
+                self.assertTrue(app.tree.exists("field|FOV"))
                 self.assertEqual(guidance(), "")
                 for task in ("Player & Supplies", "Vehicles", "Saved Items"):
                     self.button(app, task).invoke()
@@ -789,6 +801,11 @@ class NativeGuiTests(unittest.TestCase):
                 self.assertEqual(Path(app.path_var.get()), world)
                 self.assertTrue(app.tree.get_children())
                 self.assertEqual(guidance(), "")
+                settings.write_bytes(bytes(32))
+                self.button(app, "Settings").invoke()
+                self.assertIn("only zero bytes", guidance())
+                self.assertFalse(app.tree.get_children())
+                self.assertEqual(Path(app.path_var.get()), world)
                 settings.unlink()
                 self.button(app, "Settings").invoke()
                 self.assertIn("SaveSettings.es3 was not found", guidance())
@@ -800,6 +817,29 @@ class NativeGuiTests(unittest.TestCase):
                 self.button(app, "Settings").invoke()
                 self.assertIn("This file has no game settings", guidance())
                 self.assertEqual(app.status_var.get(), "The save is open; no unsaved changes.")
+            finally:
+                app.destroy()
+
+    def test_settings_preview_preserves_unsaved_world_edits_on_cancel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            world = root / ("WW_save-" + "a" * 32 + ".es3")
+            world.write_text(GAME, encoding="utf-8")
+            settings = root / "SaveSettings.es3"
+            settings.write_bytes(SLOT_SETTINGS)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=world, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.model.stage("Player.Health", "75")
+                self.button(app, "Settings").invoke()
+                self.assertTrue(app.tree.exists("preview|FOV"))
+                with patch("native_gui.messagebox.askyesno", return_value=False) as confirm:
+                    self.button(app, "Open SaveSettings.es3").invoke()
+                    confirm.assert_called_once()
+                self.assertEqual(app.storage.source.path, world)
+                self.assertEqual(app.model.changes(), {"Player.Health": 75})
+                self.assertEqual(settings.read_bytes(), SLOT_SETTINGS)
             finally:
                 app.destroy()
 
@@ -826,8 +866,13 @@ class NativeGuiTests(unittest.TestCase):
                 app.status_var.set("Marker")
                 spin.event_generate("<FocusOut>")
                 self.assertEqual(app.status_var.get(), "Marker")
+                spin.event_generate("<<Increment>>")
+                spin.delete(0, "end")
+                spin.insert(0, "50")
                 self.button(app, "Settings").invoke()
+                app.update()
                 self.assertEqual(app.status_var.get(), "SaveGame1.es3 is open; no unsaved changes.")
+                self.assertEqual(app.model.delete_planner.radius, 25)
                 app.model.stage("Player.Health", "75")
                 self.button(app, "Player & Supplies").invoke()
                 self.assertEqual(app.status_var.get(),
@@ -907,6 +952,52 @@ class NativeGuiTests(unittest.TestCase):
                 self.assertEqual(tree.selection(), tuple(rows[:2]))
                 self.assertEqual(tree.focus(), rows[1])
                 self.assertEqual(app.model.changes(), {})
+            finally:
+                app.destroy()
+
+    def test_right_click_copies_clicked_cell_or_row_without_changing_cleanup_selection(self):
+        from test_es3_delete import save_text
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            path.write_text(save_text(), encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.attributes("-alpha", 0.0)
+            try:
+                app.update()
+                app.show_task("World Cleanup")
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                app.update()
+                tree = self.descendant(app.task_frame, "Treeview")
+                tree.selection_set(("4000000001", "6000000001"))
+                selected = tree.selection()
+                row = "3000000001"
+                tree.see(row)
+                app.update()
+                for column, action, expected in (
+                    ("#0", "Copy Cell", "bandage_1(Clone)8"),
+                    ("distance", "Copy Cell", "707"),
+                    ("kind", "Copy Row", "bandage_1(Clone)8\titem\t707\tCan delete"),
+                ):
+                    with self.subTest(column=column), patch.object(tk.Menu, "tk_popup", autospec=True) as popup, \
+                            patch.object(app, "clipboard_clear") as clear, patch.object(app, "clipboard_append") as copy:
+                        x, y, w, h = tree.bbox(row, column)
+                        tree.event_generate("<Button-3>", x=x + w // 2, y=y + h // 2)
+                        popup.assert_called_once()
+                        clear.assert_not_called()
+                        popup.call_args.args[0].invoke(action)
+                        clear.assert_called_once()
+                        copy.assert_called_once_with(expected)
+                        self.assertEqual(tree.selection(), selected)
+                with patch.object(tk.Menu, "tk_popup") as popup:
+                    tree.event_generate("<Button-3>", x=30, y=8)
+                    tree.event_generate("<Button-3>", x=30, y=tree.winfo_height() - 2)
+                    popup.assert_not_called()
+                self.assertFalse(app.model.changes())
             finally:
                 app.destroy()
 
@@ -1364,9 +1455,11 @@ class NativeGuiTests(unittest.TestCase):
                 self.assertTrue(focus.instate(["disabled"]))
                 self.assertEqual(float(canvas.itemcget("item1", "width")), 1)
                 item_id = app.model.document.items[3].id
+                app.status_var.set("Previous map action")
                 self.button(app, "Show in Saved Items").invoke()
                 app.update()
                 self.assertEqual(app.active_task, "Saved Items")
+                self.assertEqual(app.status_var.get(), "SaveGame1.es3 is open; no unsaved changes.")
                 self.assertEqual(app.tree.selection(), ("item|" + item_id,))
                 self.assertTrue(app.tree.item(app.tree.parent("item|" + item_id), "open"))
                 self.assertFalse(app.editable_only.get())

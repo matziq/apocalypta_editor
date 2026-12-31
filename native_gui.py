@@ -16,11 +16,14 @@ from tkinter import filedialog, messagebox, ttk
 import preferences
 from editor_model import EditorModel
 from editor_storage import EditorStorage
-from es3_document import serialize_document
+from es3_document import inspect_document, serialize_document
+from es3_parser import at, decode_save_text
+from field_views import describe_fields
 import mod_manager
-from es3_parser import at
 from native_theme import THEME_LABELS, apply as apply_theme
 from save_transfer import ONEDRIVE_SAVES, prepare_transfer, transfer_saves
+from storage_primitives import read_bounded
+from windows_file_safety import fingerprint
 
 
 def game_save_folder() -> Path:
@@ -189,13 +192,15 @@ class EditorGUI(tk.Tk):
         self.group_items = tk.BooleanVar(value=True)
         self.editable_only = tk.BooleanVar(value=self.settings["editableOnly"])
         self._build()
+        self.copy_menu = tk.Menu(self, tearoff=False)
+        self.bind_class("Treeview", "<Button-3>", self._show_copy_menu)
         for sequence, end, extend in (("<Home>", False, False), ("<End>", True, False),
                                       ("<Control-Home>", False, False), ("<Control-End>", True, False),
                                       ("<Shift-Home>", False, True), ("<Shift-End>", True, True)):
             self.bind_class("Treeview", sequence,
                             lambda event, end=end, extend=extend: jump_tree(event.widget, end, extend))
         self._theme()
-        self.show_task(self.active_task)
+        self._render_task()
         self._backup_warning()
         self.protocol("WM_DELETE_WINDOW", self.close)
         if startup_path is not None:
@@ -251,7 +256,7 @@ class EditorGUI(tk.Tk):
         nav.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         ttk.Label(nav, text="Choose a task:").pack(side="left", padx=(0, 8))
         for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
-            ttk.Button(nav, text=task, command=lambda name=task: self.choose_task(name)).pack(side="left", padx=2)
+            ttk.Button(nav, text=task, command=lambda name=task: self.show_task(name)).pack(side="left", padx=2)
         controls = ttk.Frame(shell)
         controls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         ttk.Button(controls, text="Quick start help", command=self.help).pack(side="left")
@@ -290,7 +295,7 @@ class EditorGUI(tk.Tk):
         self.task_frame.grid(row=4, column=0, sticky="nsew")
         ttk.Label(shell, textvariable=self.status_var, anchor="w", relief="sunken", padding=5).grid(
             row=5, column=0, sticky="ew", pady=(8, 0))
-        self.show_task(self.active_task)
+        self._render_task()
 
     def _theme(self):
         self.colors = apply_theme(self, self.settings["worldTheme"], self.settings["dark"], self.settings["fontSize"])
@@ -322,6 +327,34 @@ class EditorGUI(tk.Tk):
     def _register_tree(self, tree, columns):
         self.scaled_trees.append((tree, columns))
         self._scale_tree(tree, columns)
+
+    def _show_copy_menu(self, event):
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return
+        row = tree.identify_row(event.y)
+        column = tree.identify_column(event.x)
+        if not row or not column:
+            return
+        # Snapshot the clicked row, not the selection (which may include other cleanup targets).
+        columns = tree["displaycolumns"]
+        if "#all" in columns:
+            columns = tree["columns"]
+        cells = [str(tree.item(row, "text"))] + [str(tree.set(row, key)) for key in columns]
+        cell = cells[int(column[1:])]
+        menu = self.copy_menu
+        menu.delete(0, "end")
+        menu.add_command(label="Copy Cell", command=lambda: self._copy_text(cell))
+        menu.add_command(label="Copy Row", command=lambda: self._copy_text("\t".join(cells)))
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _copy_text(self, text):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError as exc:
+            self.error("Could not copy to clipboard", exc)
 
     def _schedule_resize(self):
         if self.pending_resize:
@@ -494,7 +527,7 @@ class EditorGUI(tk.Tk):
                 self.storage.source = None
                 self.path_var.set("")
                 self.uncommitted.clear()
-                self.show_task(self.active_task)
+                self._render_task()
             transferred = transfer_saves(plan, confirmed=True)
             self.status_var.set(
                 f"{'Imported' if importing else 'Exported'} {transferred} save files to {destination}. "
@@ -537,7 +570,7 @@ class EditorGUI(tk.Tk):
             self._backup_warning()
             self.status_var.set(source.retention_warning or f"Opened {source.path.name}.")
             self.selection = None
-            self.show_task(self.active_task)
+            self._render_task()
         except (OSError, UnicodeError, ValueError) as exc:
             self.storage.source = previous_source
             self.model = previous_model
@@ -626,11 +659,6 @@ class EditorGUI(tk.Tk):
                 setattr(self, attribute, None)
         super().destroy()
 
-    def choose_task(self, task):
-        """Switch tasks from the task bar; the status bar then shows the save's state, not an old action."""
-        self.show_task(task)
-        self.status_var.set(self._state_status())
-
     def _opened_path(self):
         source = getattr(self.storage, "source", None)
         path = getattr(source, "path", None) or self.path_var.get()
@@ -667,12 +695,26 @@ class EditorGUI(tk.Tk):
         is_settings_file = opened is not None and opened.name.casefold() == "savesettings.es3"
         if task == "Settings" and not is_settings_file:
             settings = opened.with_name("SaveSettings.es3") if opened else None
-            text = (f"{shown} has no game settings. Apocalypter keeps them in SaveSettings.es3 "
-                    "in the save folder, so open that file to edit them.")
             if settings is not None and settings.is_file():
-                action = ("Open SaveSettings.es3", lambda: self.open_path(settings))
+                try:
+                    if fingerprint(settings) is None:
+                        raise ValueError("SaveSettings.es3 is not a regular single-link file.")
+                    # Opening a file changes the edit target and manages backups. Preview only its fields.
+                    document = inspect_document(decode_save_text(read_bounded(settings), settings.name))
+                    self._settings_preview = [field for field in describe_fields(document)
+                                              if field["section"] == "settings"]
+                    if self._settings_preview:
+                        text = ("Read-only preview of SaveSettings.es3. Your world save is still open. "
+                                "Open the settings file to edit these values.")
+                    else:
+                        text = "SaveSettings.es3 has no supported editable settings."
+                    action = ("Open SaveSettings.es3", lambda: self.open_path(settings))
+                except (OSError, ValueError) as exc:
+                    text = f"Cannot preview SaveSettings.es3: {exc}"
+                    action = None
             else:
-                text += " SaveSettings.es3 was not found next to this save; use Browse... to choose it."
+                text = (f"{shown} has no game settings. SaveSettings.es3 was not found next to this save; "
+                        "use Browse... to choose it.")
                 action = None
         elif is_settings_file and task != "Settings":
             label = {"Player & Supplies": "player values", "Vehicles": "vehicles",
@@ -690,6 +732,13 @@ class EditorGUI(tk.Tk):
 
     def show_task(self, task):
         self.active_task = task
+        self._render_task()
+        self.status_var.set(self._state_status())
+
+    def _render_task(self):
+        """Rebuild the current task without discarding an action's own status message."""
+        task = self.active_task
+        self._settings_preview = []
         self._schedule_resize()
         for child in self.task_frame.winfo_children():
             child.destroy()
@@ -710,7 +759,7 @@ class EditorGUI(tk.Tk):
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
             "World Cleanup": "Delete corpses and loose items away from the player to reduce clutter. "
                              "Anything near the player, attached, carried, referenced or used by mods is protected.",
-            "Settings": "Edit verified game settings. Game-slot copies and settings files are not synchronized.",
+            "Settings": "Game settings are stored in SaveSettings.es3. Only the file shown above can be edited.",
             "Mod Manager": "Install BepInEx mods from zip files, verify installed files and remove mods with backup restore.",
         }
         ttk.Label(frame, text=notes[task], style="TaskMuted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 6))
@@ -807,8 +856,8 @@ class EditorGUI(tk.Tk):
         self.detail.bind("<Configure>", lambda _event: detail_canvas.configure(scrollregion=detail_canvas.bbox("all")))
         detail_canvas.bind("<Configure>", lambda event: detail_canvas.itemconfigure(detail_window, width=event.width))
         detail_canvas.bind("<MouseWheel>", lambda event: detail_canvas.yview_scroll(-int(event.delta / 120), "units"))
-        self._refresh_tree()
         self._empty_task_guidance(task)
+        self._refresh_tree()
         search.bind("<KeyRelease>", lambda _event: self._refresh_tree())
 
     def _mods_view(self, frame):
@@ -999,8 +1048,12 @@ class EditorGUI(tk.Tk):
             return groups[name]
         if self.active_task in ("Player & Supplies", "Settings"):
             section = "player" if self.active_task == "Player & Supplies" else "settings"
-            for field in self.model.fields:
+            for field in self._settings_preview or self.model.fields:
                 if field["section"] != section or query and query not in (field["label"] + field["id"]).casefold():
+                    continue
+                if self._settings_preview:
+                    self.tree.insert(group(field["group"]), "end", iid="preview|" + field["id"],
+                                     text=field["label"], values=(field["value"], "Read-only preview"))
                     continue
                 state = self.model.read(field)
                 value = self.model.drafts.get(field["id"], field["value"]) if state["invalid"] else state["value"]
@@ -1043,7 +1096,7 @@ class EditorGUI(tk.Tk):
         if not selected:
             return
         kind, separator, identifier = selected[0].partition("|")
-        if not separator:
+        if not separator or kind == "preview":
             return
         self.selection = identifier
         for child in self.detail.winfo_children():
@@ -1175,6 +1228,9 @@ class EditorGUI(tk.Tk):
                   style="TaskMuted.TLabel").pack(side="left")
 
         def apply_radius(_event=None):
+            # Spinbox increments run at idle, possibly after navigation destroyed this task.
+            if not radius_box.winfo_exists():
+                return
             try:
                 radius = float(radius_var.get())
                 if radius == self.model.delete_planner.radius:
@@ -1380,7 +1436,7 @@ class EditorGUI(tk.Tk):
         if reopen == "Saved Items":
             self._selected()
         else:
-            self.show_task(reopen)
+            self._render_task()
 
     def _maximize(self):
         try:
@@ -1449,7 +1505,7 @@ class EditorGUI(tk.Tk):
         self.model = EditorModel(self.storage.source.content, self.model.document if self.model else None)
         self.uncommitted.clear()
         self.status_var.set("Drafts discarded; the saved file was not changed.")
-        self.show_task(self.active_task)
+        self._render_task()
 
     def review_changes(self):
         if not self.model:
@@ -1500,7 +1556,8 @@ class EditorGUI(tk.Tk):
             "2. Choose a task and select a field, vehicle, or saved item to edit.\n"
             "3. Save changes and confirm the overwrite, or enable autosave.\n\n"
             "In any list, Home and End jump to the first and last row "
-            "(Shift+Home/End extends a multi-row selection in World Cleanup).\n\n"
+            "(Shift+Home/End extends a multi-row selection in World Cleanup). "
+            "Right-click a value for Copy Cell or Copy Row.\n\n"
             "Opening creates a verified backup when retention is above zero. "
             "Autosave reuses the recovery point. Zero disables backups. "
             "Only verified existing fields can be edited. The item map is an uncalibrated world-coordinate plot.",
