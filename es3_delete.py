@@ -238,10 +238,10 @@ class DeletePlanner:
         return record, own_wrapper or own_state
 
     def _parent(self, obj: SavedObject):
-        if obj.parent_state == "root":
-            return None
         if obj.parent_ref in self.player_ids or self.world.belongs_to_player(obj):
             return PLAYER
+        if obj.parent_state == "root":
+            return None
         found = self.owners.get(obj.parent_ref, set()) - {id(obj)}
         if obj.parent_state != "linked" or len(found) != 1:
             return AMBIGUOUS
@@ -402,6 +402,9 @@ class DeletePlanner:
             soft.append("Wild Wasteland lists this object or its contents as protected from automatic cleanup.")
         if hard is None:
             for obj in members:
+                if reason := world.pocket_block(obj):
+                    block(reason)
+                    break
                 name_pattern = re.compile(re.escape(obj.name) + r"(?!\d)")
                 allowed = spans + self._safe_name_spans(obj.name)
                 plain_out = self._haystack(obj.name).count(obj.name) - sum(
@@ -477,7 +480,8 @@ class DeletePlanner:
         kind = kind_of(obj, array)
         root = self._root(obj)
         if root == PLAYER:
-            hard = "Deleting this would break your inventory: it is carried, equipped or stored by your character."
+            hard = self.world.pocket_block(obj) or (
+                "Deleting this would break your inventory: it is carried, equipped or stored by your character.")
             return Candidate(obj, array, kind, hard, hard=hard)
         if root == AMBIGUOUS:
             hard = "Deleting this could break whatever it is attached to: that parent cannot be uniquely identified."

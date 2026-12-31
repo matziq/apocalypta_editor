@@ -16,7 +16,7 @@ from native_theme import PALETTES, THEME_LABELS
 from test_es3_items import fixture
 from test_es3_scalars import GAME
 from test_es3_vehicles import synthetic_vehicle_save
-from test_es3_world import synthetic_save
+from test_es3_world import pocket_save, synthetic_save
 from test_native_storage import SLOT_SETTINGS
 from windows_file_safety import replace_file
 
@@ -1877,6 +1877,49 @@ class NativeGuiTests(unittest.TestCase):
                         self.assertTrue(tree.bbox(tree.get_children()[0]))
                         button = self.button(app, "Zoom to player")
                         self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+            finally:
+                app.destroy()
+
+    def test_pocket_slots_are_highlighted_searchable_and_protected_across_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = json.dumps(pocket_save()).encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("Item Map")
+                tree = self.descendant(app.task_frame, "Treeview")
+                for row, slot in (("0", 6), ("1", 5), ("2", 4)):
+                    self.assertIn("player-owned", tree.item(row, "tags"))
+                    self.assertIn(f"slot {slot}", tree.set(row, "location").casefold())
+                self.assertFalse(tree.item("3", "tags"))
+                self.assertEqual(tree.set("player", "location"), "Player")
+                self.descendant(app.task_frame, "TEntry").insert(0, "slot 6")
+                self.assertEqual(tree.get_children(), ("0",))
+                tree.selection_set("0")
+                app.update()
+                for task in ("Item Map", "Saved Items"):
+                    self.assertEqual(app.active_task, task)
+                    self.assertTrue(self.button(app, "Move near player").instate(["disabled"]))
+                    self.assertTrue(self.button(app, "Delete selected...").instate(["disabled"]))
+                    if task == "Item Map":
+                        self.button(app, "Show in Saved Items").invoke()
+                        app.update()
+                self.assertIn("slot 6", app.tree.set(app.tree.selection()[0], "location").casefold())
+                app.show_task("World Cleanup")
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("Items")
+                combo.event_generate("<<ComboboxSelected>>")
+                self.descendant(app.task_frame, "TEntry").insert(0, "slot 6")
+                cleanup = self.descendant(app.task_frame, "Treeview")
+                self.assertEqual(cleanup.get_children(), ("a",))
+                self.assertTrue(cleanup.set("a", "status").startswith("Blocked:"))
+                self.assertEqual(app.model.changes(), {})
+                self.assertEqual(path.read_bytes(), original)
             finally:
                 app.destroy()
 

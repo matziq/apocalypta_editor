@@ -62,6 +62,29 @@ def synthetic_save():
     })
 
 
+def pocket_save():
+    player = game_object("Player", "4908172907895950466", "9005913460443800891")
+    items = [
+        game_object("blade(Clone)7", "a", "at"),
+        game_object("scope(Clone)8", "b", "bt"),
+        game_object("rifle(Clone)9", "c", "ct"),
+        game_object("blade(Clone)71", "d", "dt"),
+        game_object("pistol(Clone)3", "e", "et", "2901622336603839876"),
+    ]
+    entries = [
+        "4|Weapon|0|9|0|0|0|0|0|0|1|1|0|0|0|rifle%28Clone%299",
+        "1|Weapon|0|9|0|0|0|0|0|0|1|0|0|0|0|pistol%28Clone%293",
+        "6|Weapon|0|9|0|0|0|0|0|0|1|1|0|0|0|blade%28Clone%297",
+        "5|Weapon|0|9|0|0|0|0|0|0|1|1|0|0|0|scope%28Clone%298",
+    ]
+    return {
+        "Player": {"__type": WRAPPER, "value": {"objs": {
+            "Health": {"__type": "float", "value": 100}, "Player": player}}},
+        "newGOArray_Items": {"__type": WRAPPER, "value": {"array": items}},
+        "Apocapocket.Slots": {"__type": "string", "value": json.dumps({"version": 3, "entries": entries})},
+    }
+
+
 class WorldTests(unittest.TestCase):
     def test_world_positions_match_js_and_unresolved_are_not_plotted(self):
         text = synthetic_save()
@@ -132,6 +155,63 @@ class WorldTests(unittest.TestCase):
         world = WorldTransforms(parse(text))
         self.assertEqual(world.known_slots, {})
         self.assertIsNone(world.identified_location(world.items[0]))
+
+    def test_pocket_slots_use_saved_numbers_exact_names_and_horizontal_positions(self):
+        from es3_document import inspect_document
+        data = pocket_save()
+        items = data["newGOArray_Items"]["value"]["array"]
+        items[0]["components"][0]["localPosition"].update(x=2, y=50)
+        doc = inspect_document(json.dumps(data))
+        for item, slot in zip(doc.items, (6, 5, 4, None, 1), strict=True):
+            self.assertEqual(doc.world.belongs_to_player(item.object), slot is not None)
+            if slot:
+                self.assertIn(f"slot {slot}", item.location.casefold())
+                self.assertIn("Apocapocket", item.location)
+            else:
+                self.assertEqual(item.location, "Unparented / world-root")
+        self.assertEqual(doc.world.position(doc.items[0].object.transform), {"x": 2, "y": 50, "z": 0})
+        items[0]["components"][0]["localPosition"]["x"] = 2.01
+        world = WorldTransforms(parse(json.dumps(data)))
+        self.assertFalse(world.belongs_to_player(world.items[0]))
+        self.assertIsNone(world.identified_location(world.items[0]))
+        self.assertIn("could not be verified", world.pocket_block(world.items[0]))
+
+    def test_pocket_slots_reject_conflicting_transforms_and_vehicle_parents(self):
+        data = pocket_save()
+        items = data["newGOArray_Items"]["value"]["array"]
+        items[0]["components"].append(dict(items[0]["components"][0]))
+        car_transform = items[4]["components"][0]["parent"]["_ES3Ref"]
+        data["newGOArray_Cars"] = {"__type": WRAPPER, "value": {"array": [
+            game_object("car(Clone)1", "car", car_transform)]}}
+        items[2]["components"][0]["parent"] = {"_ES3Ref": car_transform}
+        items.append(game_object("attachment(Clone)2", "f", "ft", "bt"))
+        world = WorldTransforms(parse(json.dumps(data)))
+        self.assertEqual(world.quick_slots, {"b": 5})
+        self.assertIsNone(world.identified_location(world.items[4]))
+        self.assertEqual([world.belongs_to_player(obj) for obj in world.items],
+                         [False, True, False, False, False, True])
+
+    def test_pocket_slots_do_not_guess_on_ambiguous_or_malformed_data(self):
+        data = pocket_save()
+        record = data["Apocapocket.Slots"]
+        entries = json.loads(record["value"])["entries"]
+        blade = entries[2]
+        for payload in ("not JSON", json.dumps({"version": 4, "entries": entries}),
+                        json.dumps({"version": 3, "entries": [blade, blade.replace("6|", "2|")]}),
+                        json.dumps({"version": 3, "entries": [blade, entries[0].replace("4|", "6|")]}),
+                        json.dumps({"version": 3, "entries": [blade.replace("6|", "7|")]}),
+                        json.dumps({"version": 3, "entries": [blade.replace("|0|blade", "|NaN|blade")]})):
+            with self.subTest(payload=payload):
+                record["value"] = payload
+                world = WorldTransforms(parse(json.dumps(data)))
+                self.assertFalse(world.belongs_to_player(world.items[0]))
+                self.assertEqual(world.identified_location(world.items[4]), "User-identified Weapon slot 3")
+        data = pocket_save()
+        data["newGOArray_Items"]["value"]["array"].append(game_object("blade(Clone)7", "other", "other-t"))
+        world = WorldTransforms(parse(json.dumps(data)))
+        self.assertFalse(world.belongs_to_player(world.items[0]))
+        self.assertFalse(world.belongs_to_player(world.items[-1]))
+        self.assertTrue(world.belongs_to_player(world.items[1]))
 
     def test_player_ownership_requires_unambiguous_parent_evidence(self):
         data = json.loads(synthetic_save())

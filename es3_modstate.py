@@ -14,17 +14,73 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import re
 import struct
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
-from es3_parser import Node, at
+from es3_parser import Node, ParseError, at, parse
 
 PATROL_KEY = "Apocapatrol.Patrol"
 MERCHANTS_KEY = "WildWasteland.Perks.Merchants.v1"
 CLEANUP_KEY = "WildWasteland.CleanupProtected"
 MAGAZINES_KEY = "Apocaunloader.Magazines"
+POCKET_KEY = "Apocapocket.Slots"
 _PATROL_MAGIC, _PATROL_VERSION, _CREW_MAGIC = 1129271361, 14, 844252247
+
+
+@dataclass(frozen=True)
+class PocketSlot:
+    number: int
+    name: str
+    world_xz: tuple[float, float] | None
+
+
+def _string_record(tree: Node, key: str) -> str | None:
+    record = at(tree, key)
+    kind, value = at(record, "__type"), at(record, "value")
+    if (record is None or set(record.props) != {"__type", "value"} or record.implicit is not None
+            or kind.value != "string" or value.kind != "string"):
+        return None
+    return value.value
+
+
+def read_pocket_slots(tree: Node) -> list[PocketSlot]:
+    """Read Apocapocket's v3 SaveMap and its 16-field SaveSlot entries without editing them."""
+    payload = _string_record(tree, POCKET_KEY)
+    if not payload:
+        return []
+    try:
+        mapping = parse(payload)
+    except ParseError:
+        return []
+    version, entries = at(mapping, "version"), at(mapping, "entries")
+    if (version is None or version.value != 3 or entries is None
+            or entries.kind != "array" or len(entries.items) > 6):
+        return []
+    result = []
+    for entry in entries.items:
+        fields = entry.value.split("|", 16) if entry.kind == "string" else []
+        if (len(fields) != 16 or fields[0] not in ("1", "2", "3", "4", "5", "6")
+                or fields[1] not in ("Weapon", "Item") or fields[2] not in ("0", "1")
+                or fields[11] not in ("0", "1") or not fields[15] or re.search(r"%(?![0-9A-Fa-f]{2})", fields[15])):
+            continue
+        try:
+            if not -2147483648 <= int(fields[3]) <= 2147483647:
+                continue
+            pose = [float(v) for v in fields[4:11]]
+            x, y, z = map(float, fields[12:15])
+            name = unquote(fields[15], errors="strict")
+        except ValueError:
+            continue
+        if not all(math.isfinite(v) for v in (*pose, x, y, z)):
+            continue
+        number = int(fields[0])
+        if fields[11] == "0" and (number > 3 or fields[1] == "Item"):
+            continue
+        result.append(PocketSlot(number, name, (x, z) if fields[11] == "1" else None))
+    return result
 
 
 def cleanup_history(tree: Node) -> dict[str, Node]:
@@ -40,12 +96,10 @@ def cleanup_history(tree: Node) -> dict[str, Node]:
 
 def magazine_history(tree: Node) -> set[str]:
     """Recognize v1 per-gun keys, not inventory slots. Unknown ledger layouts stay blocked."""
-    record = at(tree, MAGAZINES_KEY)
-    kind, value = at(record, "__type"), at(record, "value")
-    if (record is None or set(record.props) != {"__type", "value"} or record.implicit is not None
-            or kind.value != "string" or value.kind != "string"):
+    payload = _string_record(tree, MAGAZINES_KEY)
+    if not payload:
         return set()
-    header, *lines = value.value.split("\n")
+    header, *lines = payload.split("\n")
     if header != MAGAZINES_KEY + "|1":
         return set()
     claimed, guns = set(), set()

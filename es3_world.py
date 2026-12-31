@@ -6,6 +6,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 
+from es3_modstate import PocketSlot, read_pocket_slots
 from es3_parser import Node, at
 
 KNOWN_SLOTS = {
@@ -164,6 +165,9 @@ class WorldTransforms:
                 and node.value not in self.saved_transform_ids
                 and node.value not in self.ref_counts
             )
+        pockets = read_pocket_slots(tree)
+        self.pocket_names = {slot.name for slot in pockets}
+        self.quick_slots = self._resolve_quick_slots(pockets)
         self.containers = {}
         car_ref_values = []
         for candidate in self.cars:
@@ -183,6 +187,46 @@ class WorldTransforms:
                 if (car.ref and self.ref_counts[car.ref] == 1 and prefab == prefab_id
                         and matching_cars == 1 and _value(at(refs, key)) == ref):
                     self.containers[ref] = label
+
+    def _resolve_quick_slots(self, slots: list[PocketSlot]) -> dict[str, int]:
+        """Match saved slot numbers to unique items, never to the nearest item or a prefab name."""
+        if not slots or not self.player_id:
+            return {}
+        numbers = Counter(slot.number for slot in slots)
+        names = Counter(slot.name for slot in slots)
+        objects = Counter(obj.name for obj in self.items + self.cars if obj.name in self.pocket_names)
+        items = {obj.name: obj for obj in self.items if obj.name in self.pocket_names}
+        player_parents = self.player_parent_refs | (self.known_slots.keys() - self.saved_transform_ids)
+        result = {}
+        for slot in slots:
+            obj = items.get(slot.name)
+            if (numbers[slot.number] != 1 or names[slot.name] != 1 or objects[slot.name] != 1
+                    or obj is None or not obj.ref or not obj.transform_id or obj.transform is None
+                    or self.transforms.get(obj.transform_id) is not obj.transform):
+                continue
+            components = at(obj.object, "components")
+            if sum(_value(at(c, "__type")) == "Transform" for c in components.items) != 1:
+                continue
+            if slot.world_xz is not None:
+                # Apocapocket parks extra weapons and ordinary items as world roots during saves.
+                # Persistence.PickCandidate compares X/Z to that saved spot, not to the player.
+                if obj.parent_state != "root":
+                    continue
+                point = self.position(obj.transform)
+                if point is None or math.dist((point["x"], point["z"]), slot.world_xz) > 2:
+                    continue
+            elif obj.parent_ref not in player_parents:
+                continue
+            result[obj.ref] = slot.number
+        return result
+
+    def pocket_block(self, obj: SavedObject) -> str | None:
+        slot = self.quick_slots.get(obj.ref)
+        if slot:
+            return f"Carried by the player in Apocapocket quick slot {slot}. Cannot move or delete this item."
+        if obj.name in self.pocket_names:
+            return f"An Apocapocket quick slot names {obj.name}, but its assignment could not be verified."
+        return None
 
     @staticmethod
     def _vector(node: Node | None, keys: tuple[str, ...]) -> dict[str, float] | None:
@@ -234,8 +278,10 @@ class WorldTransforms:
         if obj.ref is None or self.ref_counts[obj.ref] != 1:
             return None
 
+        if obj.ref in self.quick_slots:
+            return f"Player-owned | Slot {self.quick_slots[obj.ref]} (Apocapocket)"
         slot = self.known_slots.get(obj.parent_ref)
-        if slot:
+        if slot and obj.parent_ref not in self.saved_transform_ids:
             requires_zero = obj.parent_ref in ("6374689825314962276", "9124196666788711796")
             position = self._vector(at(obj.transform, "localPosition"), ("x", "y", "z"))
             if not requires_zero or position is not None and all(position[axis] == 0 for axis in ("x", "y", "z")):
@@ -251,13 +297,16 @@ class WorldTransforms:
         return None
 
     def belongs_to_player(self, obj: SavedObject) -> bool:
-        """Require an unambiguous saved parent chain, never proximity or name."""
+        """Require a verified quick slot or an unambiguous saved parent chain."""
         visited = set()
         while obj.transform_id not in visited:
             if (not isinstance(obj.ref, str) or self.ref_counts[obj.ref] != 1
                     or not isinstance(obj.transform_id, str)
-                    or self.transforms.get(obj.transform_id) is not obj.transform
-                    or obj.parent_state != "linked"):
+                    or self.transforms.get(obj.transform_id) is not obj.transform):
+                return False
+            if obj.ref in self.quick_slots:
+                return True
+            if obj.parent_state != "linked":
                 return False
             visited.add(obj.transform_id)
             if obj.parent_ref in self.transforms and obj.parent_ref != self.player_id:

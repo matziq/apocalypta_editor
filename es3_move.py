@@ -102,6 +102,10 @@ class MovePlanner:
     def poses(self, obj: SavedObject) -> tuple[tuple[Node, ...], tuple[Node, ...]] | str:
         """Return the Transform and Rigidbody position nodes, or why the item cannot move."""
         world = self.world
+        if reason := world.pocket_block(obj):
+            return reason
+        if self.player_error:
+            return self.player_error
         if obj.parent_state != "root":
             return "Only loose world items can be moved; this item is attached, stored, or equipped."
         if (not isinstance(obj.ref, str) or world.ref_counts[obj.ref] != 1
@@ -143,8 +147,6 @@ class MovePlanner:
         return local, saved
 
     def reason(self, obj: SavedObject) -> str | None:
-        if self.player_error:
-            return self.player_error
         result = self.poses(obj)
         return result if isinstance(result, str) else None
 

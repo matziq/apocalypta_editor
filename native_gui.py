@@ -1153,6 +1153,8 @@ class EditorGUI(tk.Tk):
             position = self.model.document.world._vector(at(obj.transform, "localPosition"), ("x", "y", "z"))
             parent = (obj.parent_ref if obj.parent_state == "linked"
                       else "World root" if obj.parent_state == "root" else "Unresolved")
+            if obj.parent_state == "root" and obj.ref in self.model.document.world.quick_slots:
+                parent = "World root (temporary Apocapocket save position)"
             details = [f"Reference: {obj.ref if isinstance(obj.ref, str) else 'Unresolved'}",
                        f"Transform: {obj.transform_id if isinstance(obj.transform_id, str) else 'Unresolved'}",
                        f"Parent: {parent}",
@@ -1399,6 +1401,11 @@ class EditorGUI(tk.Tk):
         parent.rowconfigure(2, weight=1)
         refresh()
 
+    def _delete_button_state(self, ref):
+        if not es3_delete.CLEANUP_WRITES_ENABLED or ref in self.model.document.world.quick_slots:
+            return "disabled"
+        return "normal"
+
     def _delete_control(self, ref):
         marked = self.model.marked_for_deletion(ref)
 
@@ -1406,9 +1413,8 @@ class EditorGUI(tk.Tk):
             if self._toggle_deletion(ref):
                 self._refresh_tree()
 
-        state = "normal" if es3_delete.CLEANUP_WRITES_ENABLED else "disabled"
         ttk.Button(self.detail, text="Unmark selected" if marked else "Delete selected...",
-                   command=toggle, state=state).pack(anchor="w", pady=(4, 8))
+                   command=toggle, state=self._delete_button_state(ref)).pack(anchor="w", pady=(4, 8))
         if marked:
             root = self.model.delete_planner.candidates[ref].group.root
             ttk.Label(self.detail, text=f"Marked for deletion with the entire {root.name} group. "
@@ -1784,7 +1790,9 @@ class EditorGUI(tk.Tk):
         for index, (item, point) in enumerate(positioned):
             position = f'{point["x"]:.2f} / {point["z"]:.2f}' if point else "Unresolved"
             owned = world.belongs_to_player(item.object)
-            location = ("Player-owned | " if owned else "") + item.location
+            location = item.location
+            if owned and item.object.ref not in world.quick_slots:
+                location = "Player-owned | " + location
             labels[str(index)] = (f"{item.object.name} | {position} | {location}\n"
                                   + map_player_relation(point, player))
             tag_node = at(item.object.object, "tag")
@@ -1903,7 +1911,7 @@ class EditorGUI(tk.Tk):
                 item = positioned[index][0]
                 marked = self.model.marked_for_deletion(item.object.ref)
                 delete_button.configure(text="Unmark selected" if marked else "Delete selected...",
-                                        state="normal" if es3_delete.CLEANUP_WRITES_ENABLED else "disabled")
+                                        state=self._delete_button_state(item.object.ref))
                 reason = self.model.move_reason(item)
                 staged = self.model.staged_move(item)
                 move_button.state(["disabled"] if reason or staged else ["!disabled"])

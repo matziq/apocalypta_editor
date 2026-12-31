@@ -122,8 +122,7 @@ class EditorModel:
     def move_planner(self):
         if self._planner is None:
             from es3_move import MovePlanner
-            from es3_parser import parse
-            self._planner = MovePlanner(self.document.tree, None)
+            self._planner = MovePlanner(self.document.tree, self.document.world)
         return self._planner
 
     def _planner_object(self, item):

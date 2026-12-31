@@ -71,6 +71,26 @@ class MoveNearPlayerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     apply_moves(text, {"a": (11.5, 2.5, 20)})
 
+    def test_pocket_item_with_a_valid_loose_pose_cannot_move_or_be_deleted(self):
+        data = json.loads(move_save())
+        entry = "5|Item|0|9|0|0|0|0|0|0|1|1|500|7|-40|ammo_box_22%28Clone%291"
+        data["Apocapocket.Slots"] = {"__type": "string", "value": json.dumps({"version": 3, "entries": [entry]})}
+        text = json.dumps(data)
+        model = EditorModel(text.encode())
+        with self.assertRaisesRegex(ValueError, "Apocapocket quick slot 5"):
+            model.stage_move(model.document.items[0])
+        with self.assertRaisesRegex(ValueError, "Apocapocket quick slot 5"):
+            apply_moves(text, {"a": (11.5, 2.5, 20)})
+        self.assertEqual(model.stage_deletes(["a"], override=True)[0], 0)
+        with self.assertRaisesRegex(ValueError, "Apocapocket quick slot 5"):
+            serialize_document(text, {"delete:a": "override"})
+        self.assertEqual(model.changes(), {})
+
+        data["Player"]["value"]["objs"]["Player"]["components"][0]["parent"] = {"_ES3Ref": "other"}
+        reasons = self.reasons(json.dumps(data))
+        self.assertIn("Apocapocket quick slot 5", reasons["ammo_box_22(Clone)1"])
+        self.assertIn("player is attached", reasons["crate(Clone)2"])
+
     def test_move_rewrites_only_transform_and_rigidbody_positions_in_front_of_player(self):
         text = move_save().replace('{"__type": "int", "value": 0}', '{"__type": "int"0}')
         planner = MovePlanner(parse(text))
