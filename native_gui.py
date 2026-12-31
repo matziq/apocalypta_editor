@@ -251,7 +251,7 @@ class EditorGUI(tk.Tk):
         nav.grid(row=1, column=0, sticky="ew", pady=(10, 4))
         ttk.Label(nav, text="Choose a task:").pack(side="left", padx=(0, 8))
         for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
-            ttk.Button(nav, text=task, command=lambda name=task: self.show_task(name)).pack(side="left", padx=2)
+            ttk.Button(nav, text=task, command=lambda name=task: self.choose_task(name)).pack(side="left", padx=2)
         controls = ttk.Frame(shell)
         controls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         ttk.Button(controls, text="Quick start help", command=self.help).pack(side="left")
@@ -626,6 +626,68 @@ class EditorGUI(tk.Tk):
                 setattr(self, attribute, None)
         super().destroy()
 
+    def choose_task(self, task):
+        """Switch tasks from the task bar; the status bar then shows the save's state, not an old action."""
+        self.show_task(task)
+        self.status_var.set(self._state_status())
+
+    def _opened_path(self):
+        source = getattr(self.storage, "source", None)
+        path = getattr(source, "path", None) or self.path_var.get()
+        return Path(path) if path and Path(path).name else None
+
+    def _state_status(self):
+        if not self.model:
+            return "Choose a save to begin. Saves are never changed until you save or enable autosave."
+        opened = self._opened_path()
+        name = opened.name if opened else "the save"
+        prefix = "Autosave is paused after an error. " if self.autosave_failed else ""
+        try:
+            count = len(self.model.changes())
+        except ValueError:
+            return prefix + "An invalid draft blocks saving until it is corrected."
+        if count:
+            return prefix + f"{count} unsaved change{'s' if count != 1 else ''} in {name}; choose Save changes to apply."
+        return prefix + f"{name[0].upper() + name[1:]} is open; no unsaved changes."
+
+    def _task_rows(self, task):
+        if task in ("Player & Supplies", "Settings"):
+            player = task == "Player & Supplies"
+            return (sum(field["section"] == ("player" if player else "settings") for field in self.model.fields)
+                    + sum(entry.id.startswith(("Player.", "Ammo.", "global.")) == player
+                          for entry in self.model.document.readonly))
+        return len(self.model.document.items if task == "Saved Items" else self.model.document.vehicles)
+
+    def _empty_task_guidance(self, task):
+        """Explain an empty list and offer the file that has these values."""
+        if self._task_rows(task):
+            return
+        opened = self._opened_path()
+        shown = opened.name if opened else "This file"
+        is_settings_file = opened is not None and opened.name.casefold() == "savesettings.es3"
+        if task == "Settings" and not is_settings_file:
+            settings = opened.with_name("SaveSettings.es3") if opened else None
+            text = (f"{shown} has no game settings. Apocalypter keeps them in SaveSettings.es3 "
+                    "in the save folder, so open that file to edit them.")
+            if settings is not None and settings.is_file():
+                action = ("Open SaveSettings.es3", lambda: self.open_path(settings))
+            else:
+                text += " SaveSettings.es3 was not found next to this save; use Browse... to choose it."
+                action = None
+        elif is_settings_file and task != "Settings":
+            label = {"Player & Supplies": "player values", "Vehicles": "vehicles",
+                     "Saved Items": "saved items"}[task]
+            text = (f"SaveSettings.es3 holds only game settings, so it has no {label}. "
+                    "Open your world save to edit them.")
+            action = ("Load newest save", self.load_latest)
+        else:
+            text = f"No {'vehicles' if task == 'Vehicles' else 'values'} were found in {shown}."
+            action = None
+        ttk.Label(self.detail, text=text, wraplength=320).pack(anchor="w")
+        if action:
+            ttk.Button(self.detail, text=action[0], style="Select.TButton",
+                       command=action[1]).pack(anchor="w", pady=(10, 0))
+
     def show_task(self, task):
         self.active_task = task
         self._schedule_resize()
@@ -746,6 +808,7 @@ class EditorGUI(tk.Tk):
         detail_canvas.bind("<Configure>", lambda event: detail_canvas.itemconfigure(detail_window, width=event.width))
         detail_canvas.bind("<MouseWheel>", lambda event: detail_canvas.yview_scroll(-int(event.delta / 120), "units"))
         self._refresh_tree()
+        self._empty_task_guidance(task)
         search.bind("<KeyRelease>", lambda _event: self._refresh_tree())
 
     def _mods_view(self, frame):
@@ -1113,8 +1176,11 @@ class EditorGUI(tk.Tk):
 
         def apply_radius(_event=None):
             try:
+                radius = float(radius_var.get())
+                if radius == self.model.delete_planner.radius:
+                    return
                 before = len(self.model.staged_deletes())
-                self.model.set_delete_radius(float(radius_var.get()))
+                self.model.set_delete_radius(radius)
             except ValueError:
                 radius_var.set(f"{self.model.delete_planner.radius:g}")
                 self.error("Invalid radius", f"Enter {es3_delete.MIN_RADIUS:g} to {es3_delete.MAX_RADIUS:g} world units. "

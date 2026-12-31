@@ -756,6 +756,89 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_empty_lists_point_to_the_file_that_has_their_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            world = root / "SaveGame1.es3"
+            world.write_text(synthetic_save(), encoding="utf-8")
+            settings = root / "SaveSettings.es3"
+            settings.write_bytes(SLOT_SETTINGS)
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=world, discover_latest=False)
+            app.withdraw()
+
+            def guidance():
+                return " ".join(child.cget("text") for child in app.detail.winfo_children())
+
+            try:
+                app.update()
+                self.button(app, "Settings").invoke()
+                self.assertEqual(app.tree.get_children(), ())
+                self.assertIn("SaveGame1.es3 has no game settings", guidance())
+                self.button(app, "Open SaveSettings.es3").invoke()
+                app.update()
+                self.assertEqual(Path(app.path_var.get()), settings)
+                self.assertEqual(app.active_task, "Settings")
+                self.assertTrue(app.tree.get_children())
+                self.assertEqual(guidance(), "")
+                for task in ("Player & Supplies", "Vehicles", "Saved Items"):
+                    self.button(app, task).invoke()
+                    self.assertIn("SaveSettings.es3 holds only game settings", guidance())
+                with patch("native_gui.game_save_folder", return_value=root):
+                    self.button(app, "Load newest save").invoke()
+                app.update()
+                self.assertEqual(Path(app.path_var.get()), world)
+                self.assertTrue(app.tree.get_children())
+                self.assertEqual(guidance(), "")
+                settings.unlink()
+                self.button(app, "Settings").invoke()
+                self.assertIn("SaveSettings.es3 was not found", guidance())
+                with self.assertRaises(AssertionError):
+                    self.button(app, "Open SaveSettings.es3")
+                # The --smoke-test path sets the model without filling the path box.
+                app.storage.source = None
+                app.path_var.set("")
+                self.button(app, "Settings").invoke()
+                self.assertIn("This file has no game settings", guidance())
+                self.assertEqual(app.status_var.get(), "The save is open; no unsaved changes.")
+            finally:
+                app.destroy()
+
+    def test_switching_tasks_replaces_stale_action_messages_with_save_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = synthetic_save()
+            path.write_text(original, encoding="utf-8")
+            app = EditorGUI(root / "settings.json", root / "legacy", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.settings["autosave"] = False
+                self.button(app, "World Cleanup").invoke()
+                app.update()
+                spin = self.descendant(app.task_frame, "TSpinbox")
+                spin.event_generate("<FocusOut>")
+                self.assertEqual(app.status_var.get(), "SaveGame1.es3 is open; no unsaved changes.")
+                spin.delete(0, "end")
+                spin.insert(0, "25")
+                spin.event_generate("<FocusOut>")
+                self.assertEqual(app.status_var.get(), "Protection radius set to 25 units.")
+                app.status_var.set("Marker")
+                spin.event_generate("<FocusOut>")
+                self.assertEqual(app.status_var.get(), "Marker")
+                self.button(app, "Settings").invoke()
+                self.assertEqual(app.status_var.get(), "SaveGame1.es3 is open; no unsaved changes.")
+                app.model.stage("Player.Health", "75")
+                self.button(app, "Player & Supplies").invoke()
+                self.assertEqual(app.status_var.get(),
+                                 "1 unsaved change in SaveGame1.es3; choose Save changes to apply.")
+                app.model.stage("Player.Health", "not a number")
+                self.button(app, "Vehicles").invoke()
+                self.assertEqual(app.status_var.get(), "An invalid draft blocks saving until it is corrected.")
+                self.assertEqual(path.read_text(encoding="utf-8"), original)
+            finally:
+                app.destroy()
+
     def test_home_and_end_jump_to_first_and_last_rows_in_every_list(self):
         from test_es3_delete import save_text
         from native_gui import tree_rows
