@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,6 +47,92 @@ class EditorStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "changed outside"):
             editor.prune_now()
         self.assertEqual(len(list_backups(self.path)), 1)
+
+    def test_owned_marks_follow_rotating_saves_and_stop_stale_or_overridden_writes(self):
+        from editor_model import EditorModel
+        from test_es3_delete import save_text
+        data = json.loads(save_text())
+        data["Player"]["value"]["objs"]["Health"] = {"__type": "float", "value": 75}
+        original = json.dumps(data).encode()
+        self.path.write_bytes(original)
+        other_path = self.path.with_name("WW_auto-" + "a" * 32 + ".es3")
+        other_path.write_bytes(original)
+        profile = self.path.parent / "profile"
+        first = EditorStorage(self.settings, profile)
+        second = EditorStorage(self.path.parent / "standalone.json", profile)
+        opened = first.open(self.path)
+        second.open(other_path)
+        keys = EditorModel.from_source(opened).ownership_keys(["3000000001"])
+        first.update_owned(keys, True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(self.settings.exists())
+        deletion = {"delete:3000000001": "override"}
+        with self.assertRaisesRegex(OSError, "Owned"):
+            second.save(deletion, confirmed=True, autosave=True)
+        export = self.path.with_name("export.es3")
+        with self.assertRaisesRegex(OSError, "Owned"):
+            second.export_copy(export, deletion)
+        model = EditorModel.from_source(second.open(other_path))
+        self.assertTrue(model.is_owned("3000000001"))
+        self.assertEqual(model.stage_deletes(["3000000001"], override=True)[0], 0)
+        with self.assertRaisesRegex(ValueError, "Owned"):
+            second.save(deletion, confirmed=True)
+        with self.assertRaisesRegex(ValueError, "Owned"):
+            second.export_copy(export, deletion)
+        self.assertFalse(export.exists())
+        self.assertEqual(other_path.read_bytes(), original)
+        second.save({"item:3000000001:1:Quantity": 8}, confirmed=True)
+        self.assertTrue(EditorModel.from_source(second.source).is_owned("3000000001"))
+        first.update_owned(keys, False)
+        self.assertFalse(EditorModel.from_source(second.open(other_path)).is_owned("3000000001"))
+        self.assertTrue(second.save(deletion, confirmed=True)["saved"])
+        self.assertNotIn(b"bandage_1(Clone)8", other_path.read_bytes())
+
+    def test_independent_owned_marks_merge_without_unlocking_the_rest_of_the_group(self):
+        from editor_model import EditorModel
+        from test_es3_delete import save_text
+        self.path.write_bytes(save_text().encode())
+        first = EditorStorage(self.settings)
+        second = EditorStorage(self.settings)
+        model = EditorModel.from_source(first.open(self.path))
+        second.open(self.path)
+        box = model.ownership_keys(["5000000001"])
+        contents = model.ownership_keys(["6000000001"])
+        first.update_owned(box, True)
+        self.assertEqual(second.update_owned(contents, True), box | contents)
+        model.set_owned(first.update_owned(box, False))
+        self.assertFalse(model.is_owned("5000000001"))
+        self.assertEqual(model.deletion_lock("5000000001"), "ammo(Clone)11")
+        self.assertEqual(model.stage_deletes(["5000000001"], override=True)[0], 0)
+        self.assertEqual(second.open(self.path).owned, contents)
+
+    def test_unreadable_or_unwritable_owned_marks_never_silently_unlock_a_save(self):
+        from test_es3_delete import save_text
+        original = save_text().encode()
+        self.path.write_bytes(original)
+        editor = EditorStorage(self.settings)
+        source = editor.open(self.path)
+        keys = frozenset({("3000000001", "bandage_1(Clone)8")})
+        editor.update_owned(keys, True)
+        before = editor.owned_path.read_bytes()
+        with patch("preferences.replace_file", side_effect=OSError("locked")):
+            with self.assertRaisesRegex(OSError, "locked"):
+                editor.update_owned(keys, False)
+        self.assertEqual(source.owned, keys)
+        self.assertEqual(editor.owned_path.read_bytes(), before)
+        for bad in (b'{"version":1,"objects":[[]]}', b'{"version":true,"objects":[]}',
+                    b'{"version":1,"objects":[],"objects":[]}', b'{"version":1,"objects":[["r","x"],["r","x"]]}'):
+            editor.owned_path.write_bytes(bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Owned"):
+                editor.save({"delete:3000000001": "override"}, confirmed=True)
+            with self.assertRaisesRegex(ValueError, "Owned"):
+                editor.update_owned(keys, False)
+            self.assertEqual(editor.owned_path.read_bytes(), bad)
+        editor.owned_path.unlink()
+        with self.assertRaisesRegex(OSError, "missing"):
+            editor.update_owned(keys, False)
+        self.assertEqual(source.owned, keys)
+        self.assertEqual(self.path.read_bytes(), original)
 
 
 if __name__ == "__main__":

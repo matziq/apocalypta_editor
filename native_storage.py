@@ -12,6 +12,7 @@ from pathlib import Path
 
 from es3_document import Document, inspect_document, serialize_checked
 from es3_parser import MAX_BYTES, MAX_SIZE_TEXT, at, decode_save_text, parse
+from es3_world import OwnedKeys
 from storage_primitives import create_verified_backup, digest, list_backups, read_bounded
 from windows_file_safety import delete_unchanged, fingerprint, hold_unchanged, replace_file
 
@@ -33,6 +34,7 @@ class Source:
     load_length: int = 0
     retention_warning: str = ""
     document: Document | None = field(default=None, repr=False, compare=False)
+    owned: OwnedKeys = field(default_factory=frozenset, repr=False, compare=False)
 
 
 def _verified(path: Path | None, length: int, expected_hash: str | None) -> bool:
@@ -137,7 +139,7 @@ def save_source(source: Source, changes: dict, *, confirmed: bool, autosave: boo
     original = read_bounded(source.path)
     if digest(original) != source.hash:
         raise OSError("The original changed outside the editor. Nothing was written.")
-    text, document = serialize_checked(original.decode("utf-8"), changes, source.document)
+    text, document = serialize_checked(original.decode("utf-8"), changes, source.document, owned=source.owned)
     edited = text.encode("utf-8")
     if len(edited) > MAX_BYTES:
         raise ValueError(f"Edited save exceeds the {MAX_SIZE_TEXT} limit.")

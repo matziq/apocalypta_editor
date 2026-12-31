@@ -9,7 +9,7 @@ from es3_items import Item, _number, _value, inspect_items
 from es3_parser import Node, at, parse
 from es3_scalars import Scalar, WRAPPER, inspect_scalars, serialize_fields
 from es3_vehicles import Vehicle, inspect_vehicles
-from es3_world import WorldTransforms
+from es3_world import OwnedKeys, WorldTransforms
 
 WEAPON_AMMO = frozenset((
     "ammoakms", "ammoakmdrum", "ammoakmtrash", "ammo22pipepistol",
@@ -92,11 +92,13 @@ def inspect_document(text: str, tree: Node | None = None) -> Document:
     return Document(fields, readonly, items, vehicles, world, tree, text)
 
 
-def serialize_document(text: str, changes: dict, document: Document | None = None) -> str:
-    return serialize_checked(text, changes, document)[0]
+def serialize_document(text: str, changes: dict, document: Document | None = None,
+                       *, owned: OwnedKeys = frozenset()) -> str:
+    return serialize_checked(text, changes, document, owned=owned)[0]
 
 
-def serialize_checked(text: str, changes: dict, document: Document | None = None) -> tuple[str, Document]:
+def serialize_checked(text: str, changes: dict, document: Document | None = None,
+                      *, owned: OwnedKeys = frozenset()) -> tuple[str, Document]:
     """Apply changes and return (edited text, its re-inspected document).
 
     document: an already inspected document of exactly this text, reused instead of parsing again.
@@ -125,7 +127,7 @@ def serialize_checked(text: str, changes: dict, document: Document | None = None
     edited = set(moves) | {key.split(":")[1] for key in scalars
                            if key.startswith(("item:", "vehicle:")) and key.count(":") >= 2}
     # Nothing else changed the text, so the already parsed tree is exactly this text's tree.
-    result, checked = apply_deletes_checked(result, deletes, overrides, edited,
-                                            document.tree if result is document.text or result == document.text else None)
+    tree = document.tree if result is document.text or result == document.text else None
+    result, checked = apply_deletes_checked(result, deletes, overrides, edited, tree, owned=owned)
     # The round-trip gate inspects the edited text; a deletion's verification parse of exactly it is reused.
     return result, inspect_document(result, checked)

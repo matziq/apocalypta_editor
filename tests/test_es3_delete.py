@@ -71,6 +71,78 @@ class DeleteTests(unittest.TestCase):
         self.assertEqual({m.name for m in part.group.members}, {"box(Clone)10", "ammo(Clone)11"})
         self.assertIn("WildWasteland.LightSwitches.8000000001", planner.candidates["8000000001"].group.keys)
 
+    def test_owned_part_cancels_pending_group_and_blocks_every_deletion_path(self):
+        data = json.loads(save_text())
+        car = data["newGOArray_Cars"]["value"]["array"][0]
+        part = obj("wheel(Clone)22", "8200000001", "8200000002", parent=car["transformID"])
+        data["newGOArray_Items"]["value"]["array"].append(part)
+        text = json.dumps(data)
+        model = EditorModel(text.encode())
+        self.assertEqual(model.stage_deletes(["8000000001", "2000000001"], override=True), (2, []))
+        model.stage("item:3000000001:1:Quantity", "7")
+        keys = model.ownership_keys(["8200000001"])
+        self.assertEqual(model.set_owned(keys), 1)
+        self.assertEqual(model.changes(), {"delete:2000000001": True, "item:3000000001:1:Quantity": 7})
+        self.assertTrue(model.is_owned("8200000001"))
+        self.assertFalse(model.is_owned("8000000001"))
+        model.set_delete_radius(25)
+        for ref in ("8000000001", "8200000001"):
+            candidate = model.delete_planner.candidates[ref]
+            self.assertIn(part["name"], candidate.hard)
+            self.assertFalse(candidate.overridable)
+            self.assertEqual(model.stage_deletes([ref], override=True)[0], 0)
+            with self.assertRaisesRegex(ValueError, "Owned"):
+                serialize_document(text, {"delete:" + ref: "override"}, owned=keys)
+        saved = serialize_document(text, model.changes(), owned=keys)
+        self.assertIn(car["name"], saved)
+        self.assertIn(part["name"], saved)
+        self.assertNotIn("Rat_Dead(Clone)7", saved)
+        model.set_owned(model.ownership_keys(["8000000001"]))
+        self.assertEqual(model.stage_deletes(["8200000001"], override=True)[0], 0)
+        model.set_owned(frozenset())
+        self.assertEqual(model.staged_deletes(), {"2000000001"})
+        self.assertTrue(model.delete_planner.candidates["8200000001"].overridable)
+        self.assertEqual(model.stage_deletes(["8200000001"], override=True)[0], 1)
+
+    def test_owned_requires_exact_unique_instance_not_an_array_position_or_type(self):
+        data = json.loads(save_text())
+        data["Player"]["value"]["objs"]["Health"] = {"__type": "float", "value": 75}
+        items = data["newGOArray_Items"]["value"]["array"]
+        owned = EditorModel(save_text().encode()).ownership_keys(["3000000001"])
+        items.reverse()
+        items.append(obj("bandage_1(Clone)80", "3100000001", "3100000002"))
+        model = EditorModel(json.dumps(data).encode(), owned=owned)
+        self.assertTrue(model.is_owned("3000000001"))
+        self.assertFalse(model.is_owned("3100000001"))
+        self.assertEqual(model.stage_deletes(["3000000001", "3100000001"], override=True)[0], 1)
+        self.assertEqual(model.staged_deletes(), {"3100000001"})
+        other = frozenset({("3000000001", "bandage_1(Clone)80"), ("3100000001", "bandage_1(Clone)8")})
+        model.set_owned(other)
+        self.assertIsNone(model.deletion_lock("3000000001"))
+        self.assertIsNone(model.deletion_lock("3100000001"))
+        items[-1]["_ES3Ref"] = "3000000001"
+        ambiguous = EditorModel(json.dumps(data).encode())
+        with self.assertRaisesRegex(ValueError, "unique"):
+            ambiguous.ownership_keys(["3000000001"])
+        with self.assertRaisesRegex(ValueError, "unique"):
+            ambiguous.ownership_keys(["missing"])
+
+    def test_owned_prevents_deletion_not_moves_and_removal_does_not_unlock_inventory(self):
+        from test_es3_move import move_save
+        text = move_save()
+        model = EditorModel(text.encode())
+        keys = model.ownership_keys(["a", "h"])
+        model.set_owned(keys)
+        model.stage_move(model.document.items[0])
+        result = serialize_document(text, model.changes(), owned=keys)
+        moved = EditorModel(result.encode(), owned=keys)
+        self.assertTrue(moved.is_owned("a"))
+        self.assertEqual(moved.stage_deletes(["a", "h"], override=True)[0], 0)
+        moved.set_owned(frozenset())
+        self.assertIn("inventory", moved.delete_planner.reason("h"))
+        self.assertEqual(moved.stage_deletes(["a", "h"], override=True)[0], 1)
+        self.assertEqual(moved.staged_deletes(), {"a"})
+
     def test_override_deletes_whole_group_and_owned_mod_key_only(self):
         text = save_text()
         for ref in ("6000000001", "8000000001"):
@@ -427,6 +499,10 @@ class RecordOnlyVehicleTests(unittest.TestCase):
         self.assertIsNone(candidate.hard)
         self.assertIn("Saved only in its own record", candidate.reason)
         self.assertIn("radiator_small(Clone)77", candidate.reason)
+        for owned in (frozenset({("9000000001", car["name"])}),
+                      frozenset({("9300000001", "radiator_small(Clone)77")})):
+            with self.subTest(owned=owned), self.assertRaisesRegex(ValueError, "Owned"):
+                apply_deletes(text, ["9000000001"], overrides={"9000000001"}, owned=owned)
         with self.assertRaisesRegex(ValueError, "Saved only in its own record"):
             apply_deletes(text, ["9000000001"])
         with patch("es3_delete.CLEANUP_WRITES_ENABLED", True):

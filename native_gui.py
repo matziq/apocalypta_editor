@@ -17,7 +17,7 @@ import es3_delete
 import preferences
 from editor_model import EditorModel
 from editor_storage import EditorStorage
-from es3_document import inspect_document, serialize_document
+from es3_document import inspect_document
 from es3_parser import at, decode_save_text
 from field_views import describe_fields
 import mod_manager
@@ -163,10 +163,11 @@ class EditorGUI(tk.Tk):
                 self.state("zoomed")
             except tk.TclError:
                 pass
-        self.storage = EditorStorage(
-            Path(settings_file) if settings_file else preferences.settings_path(),
-            Path(legacy_dir) if legacy_dir else Path(os.environ.get("LOCALAPPDATA", "")) / "ApocalypterSaveEditor",
-        )
+        if legacy_dir is None and settings_file is None:
+            local = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+            legacy_dir = Path(local) / "ApocalypterSaveEditor"
+        self.storage = EditorStorage(Path(settings_file) if settings_file else preferences.settings_path(),
+                                     Path(legacy_dir) if legacy_dir else None)
         self.model = None
         self.uncommitted = set()
         self.pending_autosave = None
@@ -558,7 +559,7 @@ class EditorGUI(tk.Tk):
         try:
             with self._busy(f"Opening {Path(path).name}..."):
                 source = self.storage.open(Path(path))
-                model = EditorModel(source.content, source.document)
+                model = EditorModel.from_source(source)
             settings = self.storage.settings()
             if self.pending_autosave:
                 self.after_cancel(self.pending_autosave)
@@ -585,6 +586,19 @@ class EditorGUI(tk.Tk):
             self.pending_autosave = None
         if self.settings["autosave"] and not self.autosave_failed:
             self.pending_autosave = self.after(900, self._autosave)
+
+    @contextmanager
+    def _pause_autosave(self):
+        # Modal dialogs run Tk timers. Keep the selected objects and drafts stable until we finish.
+        pending = self.pending_autosave
+        if pending:
+            self.after_cancel(pending)
+            self.pending_autosave = None
+        try:
+            yield
+        finally:
+            if pending and self.model.drafts:
+                self.schedule_autosave()
 
     def _autosave(self):
         self.pending_autosave = None
@@ -623,7 +637,7 @@ class EditorGUI(tk.Tk):
         try:
             with self._busy("Saving and verifying..."):
                 result = self.storage.save(changes, confirmed=True, autosave=automatic)
-                self.model = EditorModel(self.storage.source.content, self.storage.source.document)
+                self.model = EditorModel.from_source(self.storage.source)
             self.uncommitted.clear()
             if any(key.startswith(es3_delete.DELETE_PREFIX) for key in changes):
                 # Deleting array entries changes the indexes used by rows and map markers.
@@ -760,8 +774,8 @@ class EditorGUI(tk.Tk):
         ttk.Label(frame, text=task, style="Task.TLabel", font="TkHeadingFont").grid(row=0, column=0, sticky="w")
         notes = {
             "Player & Supplies": "Edit verified player values. Maximize sets Health to 100, Armor to 250, Hunger, Fatigue and Sanity to 0, and leaves plates and unverified capacities unchanged.",
-            "Vehicles": "Select a vehicle to inspect or delete it. Deleting a vehicle also removes its parts and cargo.",
-            "Saved Items": "Select an item to inspect or delete it. Deleting an attached item removes its entire group.",
+            "Vehicles": "Deleting a vehicle removes its parts and cargo. Mark it as owned to protect the whole group.",
+            "Saved Items": "Deleting an attached item removes its entire group. Mark it as owned to protect the group.",
             "Item Map": "Read-only world X/Z positions, not the in-game map. Unresolved positions are not plotted.",
             "World Cleanup": "Delete corpses and loose items away from the player to reduce clutter. "
                              "Anything near the player, attached, carried, referenced or used by mods is protected.",
@@ -792,6 +806,8 @@ class EditorGUI(tk.Tk):
         self.filter_var.set("")
         search = ttk.Entry(toolbar, textvariable=self.filter_var, width=24)
         search.pack(side="left", padx=5)
+        if task in ("Vehicles", "Saved Items"):
+            ToolTip(search, "Search for Owned to show only the objects you marked as owned.")
         if task in ("Player & Supplies", "Saved Items"):
             ttk.Button(toolbar, text="Maximize All", style="Bulk.TButton",
                        command=self._maximize).pack(side="left", padx=5)
@@ -1063,14 +1079,30 @@ class EditorGUI(tk.Tk):
                 visit(child)
         visit("")
 
+    def _object_note(self, ref):
+        if self.model.marked_for_deletion(ref):
+            return "Marked for deletion"
+        if self.model.is_owned(ref):
+            return "Owned"
+        owner = self.model.deletion_lock(ref)
+        return f"Locked by {owner}" if owner else ""
+
+    def _matches_object(self, query, ref, *fields):
+        if query == "owned":
+            return self.model.is_owned(ref)
+        return not query or any(query in text.casefold() for text in fields)
+
     def _refresh_tree(self):
         selected = self.tree.selection()
+        collapsed = {self.tree.item(row, "text") for row in self.tree.get_children()
+                     if self.active_task == "Saved Items" and self.tree.get_children(row)
+                     and not self.tree.item(row, "open")}
         self.tree.delete(*self.tree.get_children())
         query = self.filter_var.get().casefold().strip()
         groups = {}
         def group(name):
             if name not in groups:
-                groups[name] = self.tree.insert("", "end", text=name, open=True)
+                groups[name] = self.tree.insert("", "end", text=name, open=name not in collapsed)
             return groups[name]
         if self.active_task in ("Player & Supplies", "Settings"):
             section = "player" if self.active_task == "Player & Supplies" else "settings"
@@ -1094,23 +1126,28 @@ class EditorGUI(tk.Tk):
             for item in self.model.document.items:
                 if self.editable_only.get() and not item.fields:
                     continue
-                if query and query not in (item.object.name + item.location + str(item.object.ref)).casefold():
+                ref = item.object.ref
+                note = self._object_note(ref)
+                if not self._matches_object(query, ref, item.object.name, item.location, str(ref), note):
                     continue
                 parent = group(item.location) if self.group_items.get() else ""
-                prefix = "Marked for deletion | " if self.model.marked_for_deletion(item.object.ref) else ""
+                prefix = note + " | " if note else ""
                 self.tree.insert(parent, "end", iid="item|" + item.id,
                                  text=item.object.name, values=(len(item.fields), prefix + item.location))
         else:
             for vehicle in self.model.document.vehicles:
-                if query and query not in vehicle.name.casefold():
+                note = self._object_note(vehicle.ref)
+                if not self._matches_object(query, vehicle.ref, vehicle.name, note):
                     continue
-                notes = (["Marked for deletion"] if self.model.marked_for_deletion(vehicle.ref) else [])
+                notes = [note] if note else []
                 self.tree.insert("", "end", iid="vehicle|" + vehicle.id, text=vehicle.name,
                                  values=(len(vehicle.fields), "; ".join(notes + vehicle.warnings)))
         self._apply_tree_sort()
         if selected:
             if self.tree.exists(selected[0]):
                 self.tree.selection_set(selected[0])
+                self.tree.focus(selected[0])
+                self.tree.see(selected[0])
             self._selected()
 
     def _sync_tree_values(self):
@@ -1244,7 +1281,7 @@ class EditorGUI(tk.Tk):
         protected_var = tk.BooleanVar(value=False)
         ttk.Label(bar, text="Show").pack(side="left")
         kinds = ttk.Combobox(bar, textvariable=kind_var, state="readonly", width=12,
-                             values=("Corpses", "Items", "Vehicles", "All"))
+                             values=("Corpses", "Items", "Vehicles", "All", "Owned"))
         kinds.pack(side="left", padx=5)
         ttk.Checkbutton(bar, text="Include protected", variable=protected_var,
                         command=lambda: refresh()).pack(side="left", padx=5)
@@ -1260,7 +1297,7 @@ class EditorGUI(tk.Tk):
         ttk.Label(filter_bar, text="Filter").pack(side="left")
         filter_box = ttk.Entry(filter_bar, textvariable=filter_var, width=40)
         filter_box.pack(side="left", padx=5)
-        ttk.Label(filter_bar, text="Search name, kind or reason; Protected, Blocked, Marked and Can delete match status only.",
+        ttk.Label(filter_bar, text="Search name, kind or reason. Status: Owned, Protected, Blocked, Marked or Can delete.",
                   style="TaskMuted.TLabel").pack(side="left")
 
         def apply_radius(_event=None):
@@ -1301,33 +1338,36 @@ class EditorGUI(tk.Tk):
 
         for column, title in titles.items():
             tree.heading(column, text=title, command=lambda c=column: sort_by(c))
-        tree.column("#0", width=280)
-        tree.column("kind", width=80)
-        tree.column("distance", width=100, anchor="e")
-        tree.column("status", width=520)
+        tree.column("distance", anchor="e")
+        self._register_tree(tree, (("#0", 140, 280), ("kind", 60, 80), ("distance", 80, 100),
+                                   ("status", 180, 520)))
         tree.grid(row=2, column=0, sticky="nsew")
-        self.scaled_trees.append(tree)
         summary = tk.StringVar()
         ttk.Label(parent, textvariable=summary, wraplength=950).grid(row=3, column=0, sticky="w", pady=(6, 0))
         actions = ttk.Frame(parent)
         actions.grid(row=4, column=0, sticky="w", pady=(6, 0))
-        wanted = {"Corpses": {"corpse"}, "Items": {"item"}, "Vehicles": {"vehicle"},
-                  "All": {"corpse", "item", "vehicle"}}
+        wanted = {"Corpses": "corpse", "Items": "item", "Vehicles": "vehicle"}
 
         def refresh():
             planner = self.model.delete_planner
             marked = self.model.staged_deletes()
             selected = set(tree.selection())
+            focus = tree.focus()
             tree.delete(*tree.get_children())
             needle = filter_var.get().strip().casefold()
             status_filter = "marked" if needle == "marked for deletion" else needle
+            kind = wanted.get(kind_var.get())
+            only_owned = kind_var.get() == "Owned" or status_filter == "owned"
             shown = 0
             rows = []
             for ref, candidate in planner.candidates.items():
-                if candidate.kind not in wanted[kind_var.get()]:
+                if kind and candidate.kind != kind:
                     continue
                 is_marked = self.model.marked_for_deletion(ref)
-                if candidate.reason and not protected_var.get() and not is_marked:
+                if only_owned:
+                    if not self.model.is_owned(ref):
+                        continue
+                elif candidate.reason and not protected_var.get() and not is_marked:
                     continue
                 if is_marked:
                     category = "Marked"
@@ -1335,7 +1375,8 @@ class EditorGUI(tk.Tk):
                     if self.model.drafts.get(f"delete:{candidate.root_ref}") == "override":
                         detail += " (protection overridden)"
                 elif candidate.hard:
-                    category, detail = "Blocked", f": {candidate.hard}"
+                    label = " (Owned)" if self.model.is_owned(ref) else ""
+                    category, detail = "Blocked", f"{label}: {candidate.hard}"
                 elif candidate.reason:
                     category, detail = "Protected", f" (select it to override): {candidate.reason}"
                 else:
@@ -1344,7 +1385,8 @@ class EditorGUI(tk.Tk):
                 if status_filter in ("protected", "blocked", "marked", "can delete"):
                     if status_filter != category.casefold():
                         continue
-                elif needle and needle not in f"{candidate.obj.name}\n{candidate.kind}\n{status}".casefold():
+                elif (needle and needle != "owned"
+                      and needle not in f"{candidate.obj.name}\n{candidate.kind}\n{status}".casefold()):
                     continue
                 rows.append((ref, candidate.obj.name, candidate.kind,
                              self.model.delete_planner.distance(candidate.obj), status))
@@ -1360,6 +1402,9 @@ class EditorGUI(tk.Tk):
             for col, title in titles.items():
                 tree.heading(col, text=title + ((" \u25bc" if reverse else " \u25b2") if col == column else ""))
             tree.selection_set([ref for ref in selected if tree.exists(ref)])
+            if focus and tree.exists(focus):
+                tree.focus(focus)
+                tree.see(focus)
             deletable = sum(1 for c in planner.candidates.values() if not c.reason)
             where = ("The saved player position is unresolved, so nothing can be deleted. " if planner.player is None
                      else f"Objects within {planner.radius:g} units (horizontal X/Z) of the player are protected. ")
@@ -1384,7 +1429,25 @@ class EditorGUI(tk.Tk):
                    command=lambda: mark(tree.selection(), True)).pack(side="left")
         ttk.Button(actions, text="Delete all shown...", style="Bulk.TButton", state=state,
                    command=lambda: mark(tree.get_children(), False)).pack(side="left", padx=5)
-        ttk.Button(actions, text="Unmark selected", command=unmark).pack(side="left", padx=5)
+        cancel_delete = ttk.Button(actions, text="Unmark selected", command=unmark)
+        cancel_delete.pack(side="left", padx=5)
+        ToolTip(cancel_delete, "Cancel pending deletions only. This never removes Owned marks.")
+        ttk.Separator(actions, orient="vertical").pack(side="left", fill="y", padx=8)
+        mark_owned = ttk.Button(actions, text="Mark as owned", state="disabled",
+                                command=lambda: self._change_owned(tree.selection(), True, refresh))
+        mark_owned.pack(side="left", padx=5)
+        ToolTip(mark_owned, "Save deletion protection in this editor. Find your marks under Show > Owned.")
+        remove_owned = ttk.Button(actions, text="Remove owned mark...", state="disabled",
+                                  command=lambda: self._change_owned(tree.selection(), False, refresh))
+        remove_owned.pack(side="left", padx=5)
+
+        def ownership_actions(_event):
+            refs = tree.selection()
+            can_mark = any(self.model.can_mark_owned(r) and not self.model.is_owned(r) for r in refs)
+            mark_owned.state(["!disabled"] if can_mark else ["disabled"])
+            remove_owned.state(["!disabled"] if any(self.model.is_owned(r) for r in refs) else ["disabled"])
+
+        tree.bind("<<TreeviewSelect>>", ownership_actions)
         if not enabled:
             ttk.Label(actions, text=es3_delete.CLEANUP_DISABLED_REASON, wraplength=700,
                       style="TaskMuted.TLabel").pack(side="left", padx=10)
@@ -1401,8 +1464,50 @@ class EditorGUI(tk.Tk):
         parent.rowconfigure(2, weight=1)
         refresh()
 
+    def _change_owned(self, refs, mark, refresh):
+        targets = [r for r in refs if self.model.is_owned(r) != mark]
+        valid = [r for r in targets if self.model.can_mark_owned(r)]
+        if not valid:
+            self.status_var.set("Select objects with unique saved identities to change their Owned marks.")
+            return
+        with self._pause_autosave():
+            keys = self.model.ownership_keys(valid)
+            if not mark:
+                names = sorted(name for _, name in keys)
+                preview = "\n".join(names[:12]) + (f"\n...and {len(names) - 12} more" if len(names) > 12 else "")
+                if not messagebox.askyesno(
+                        "Remove Owned marks?",
+                        f"Remove deletion protection for {len(keys)} object(s) in all matching saves?\n\n{preview}"
+                        "\n\nNothing will be deleted. Other Owned marks and safety checks still apply.",
+                        parent=self, default="no"):
+                    return
+            try:
+                owned = self.storage.update_owned(keys, mark)
+            except (OSError, ValueError) as exc:
+                message = str(exc)
+                if mark and any(self.model.marked_for_deletion(r) for r in valid):
+                    self.model.unstage_deletes(valid)
+                    refresh()
+                    message += "\nPending deletions of the selected groups were canceled for safety."
+                self.error("Owned marks not saved", message)
+                return
+            dropped = self.model.set_owned(owned)
+            refresh()
+            status = (f"Marked {len(keys)} object(s) as Owned. Their groups cannot be deleted."
+                      if mark else f"Removed {len(keys)} Owned mark(s). Other protections still apply.")
+            if dropped:
+                status += f" Canceled {dropped} pending group deletion(s)."
+            if len(valid) < len(targets):
+                status += f" Skipped {len(targets) - len(valid)} without a unique saved identity."
+            self.status_var.set(status + " Saved in the editor only.")
+
+    def _owned_button_options(self, ref):
+        return {"text": "Remove owned mark..." if self.model.is_owned(ref) else "Mark as owned",
+                "state": "normal" if self.model.can_mark_owned(ref) else "disabled"}
+
     def _delete_button_state(self, ref):
-        if not es3_delete.CLEANUP_WRITES_ENABLED or ref in self.model.document.world.quick_slots:
+        if (not es3_delete.CLEANUP_WRITES_ENABLED or ref in self.model.document.world.quick_slots
+                or self.model.deletion_lock(ref)):
             return "disabled"
         return "normal"
 
@@ -1413,6 +1518,17 @@ class EditorGUI(tk.Tk):
             if self._toggle_deletion(ref):
                 self._refresh_tree()
 
+        def toggle_owned():
+            self._change_owned([ref], not self.model.is_owned(ref), self._refresh_tree)
+
+        ttk.Button(self.detail, command=toggle_owned, **self._owned_button_options(ref)).pack(anchor="w", pady=(4, 0))
+        if self.model.deletion_lock(ref):
+            label = self._object_note(ref)
+            ttk.Label(self.detail, text=f"{label}. This editor cannot delete the group while any member is Owned.",
+                      wraplength=320).pack(anchor="w", pady=(4, 0))
+        elif not self.model.can_mark_owned(ref):
+            ttk.Label(self.detail, text="No unique saved identity for an Owned mark.",
+                      wraplength=320).pack(anchor="w")
         ttk.Button(self.detail, text="Unmark selected" if marked else "Delete selected...",
                    command=toggle, state=self._delete_button_state(ref)).pack(anchor="w", pady=(4, 8))
         if marked:
@@ -1452,7 +1568,7 @@ class EditorGUI(tk.Tk):
         skipped = sorted(c.obj.name for c in chosen if c.overridable and not allow_override)
         if not free and not override:
             self.error("Nothing to delete", "None of the selected objects can be deleted."
-                       + ("\n\nBlocked (deleting would break the save):\n" + "\n".join(blocked[:10])
+                       + ("\n\nBlocked (cannot override):\n" + "\n".join(blocked[:10])
                           if blocked else "")
                        + ("\n\nProtected objects are deleted only when you select them and choose "
                           "Delete selected..." if skipped else ""))
@@ -1480,7 +1596,7 @@ class EditorGUI(tk.Tk):
             text += (f"WARNING: {rows} selected row(s) are PROTECTED ({len(override)} group(s)):\n"
                      + "\n".join(lines) + "\n\n")
         if blocked:
-            text += (f"Skipped, blocked because deleting would break the save ({len(blocked)}):\n"
+            text += (f"Skipped, blocked from deletion ({len(blocked)}):\n"
                      + "\n".join(blocked[:8]) + ("\n..." if len(blocked) > 8 else "") + "\n\n")
         if skipped:
             text += f"Skipped protected objects (select them to override): {len(skipped)}\n\n"
@@ -1491,18 +1607,10 @@ class EditorGUI(tk.Tk):
                  if self.settings["autosave"] else "Close the game first. Choose Save changes to apply. ")
         text += ("Backups are disabled. No recovery copy will be created." if not self.settings["backupLimit"]
                  else "Restore the verified backup to undo a saved deletion.")
-        # A modal dialog runs Tk timers. Do not swap the model while the user reviews the group.
-        pending = self.pending_autosave
-        if pending:
-            self.after_cancel(pending)
-            self.pending_autosave = None
-        try:
+        with self._pause_autosave():
             confirmed = messagebox.askyesno(
                 "Delete PROTECTED objects?" if override else "Delete from world", text,
                 icon="warning" if override else "question", parent=self, default="no")
-        finally:
-            if pending:
-                self.schedule_autosave()
         if not confirmed:
             return False
         marked, refused = self.model.stage_deletes([c.obj.ref for c in free + override], override=bool(override))
@@ -1595,7 +1703,7 @@ class EditorGUI(tk.Tk):
         if self.pending_autosave:
             self.after_cancel(self.pending_autosave)
             self.pending_autosave = None
-        self.model = EditorModel(self.storage.source.content, self.model.document if self.model else None)
+        self.model = EditorModel.from_source(self.storage.source)
         self.uncommitted.clear()
         self.status_var.set("Drafts discarded; the saved file was not changed.")
         self._render_task()
@@ -1625,19 +1733,15 @@ class EditorGUI(tk.Tk):
             self.status_var.set("Open a save first.")
             return
         try:
-            changes = self.model.changes() if edited else {}
-            content = (serialize_document(self.model.content.decode("utf-8"), changes).encode("utf-8")
-                       if edited else self.model.content)
+            changes = self.model.changes() if edited else None
             source = self.storage.source.path
             name = source.stem + (".edited.es3" if edited else ".original.bak")
-            target = filedialog.asksaveasfilename(parent=self, title="Export copy",
-                                                  initialfile=name, initialdir=str(source.parent))
-            if not target:
-                return
-            with Path(target).open("xb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
+            with self._pause_autosave():
+                target = filedialog.asksaveasfilename(parent=self, title="Export copy",
+                                                      initialfile=name, initialdir=str(source.parent))
+                if not target:
+                    return
+                self.storage.export_copy(Path(target), changes)
             self.status_var.set(f"Exported copy to {target}; drafts remain staged.")
         except (OSError, UnicodeError, ValueError) as exc:
             self.error("Export failed; an incomplete copy may remain", exc)
@@ -1648,6 +1752,8 @@ class EditorGUI(tk.Tk):
             "1. Browse to an Apocalypter .es3 file or load the newest game slot.\n"
             "2. Choose a task and select a field, vehicle, or saved item to edit.\n"
             "3. Save changes and confirm the overwrite, or enable autosave.\n\n"
+            "Mark as owned protects the entire group from this editor's deletion commands. "
+            "These marks are saved separately. Find them in World Cleanup under Show > Owned.\n\n"
             "In any list, Home and End jump to the first and last row "
             "(Shift+Home/End extends a multi-row selection in World Cleanup). "
             "Right-click a value for Copy Cell or Copy Row.\n\n"
@@ -1711,7 +1817,7 @@ class EditorGUI(tk.Tk):
         coordinate_toggle = ttk.Checkbutton(controls, text="Only items with coordinates",
                                             variable=coordinates_only)
         coordinate_toggle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ToolTip(search, "Filter the list by saved name, type, tag, or location.")
+        ToolTip(search, "Filter by name, type, tag or location. Enter Owned to see only your manual marks.")
         ttk.Label(controls, text="Player and player-owned items are highlighted.").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Label(controls, text="Icons: bullets = ammo; cross = medical; drop = liquids; "
@@ -1811,15 +1917,21 @@ class EditorGUI(tk.Tk):
             selection = tree.selection()
             tree.delete(*tree.get_children())
             text = query.get().casefold().strip()
-            visible = [key for key, row in rows.items()
-                       if (not coordinates_only.get() or row[1] is not None)
-                       and (not text or text in " ".join((row[0], row[3], row[4])).casefold())]
+            locations = {}
+            for key, (name, point, _, location, extra, _) in rows.items():
+                if coordinates_only.get() and point is None:
+                    continue
+                ref = None if key == "player" else positioned[int(key)][0].object.ref
+                note = self._object_note(ref) if ref else ""
+                if self._matches_object(text, ref, name, location, extra, note):
+                    locations[key] = f"{note} | {location}" if note else location
+            visible = list(locations)
             column = sort["column"]
             if column is not None:
                 def order(key):
                     row = rows[key]
                     return ((row[1]["x"], row[1]["z"]) if column == "position" and row[1] is not None
-                            else row[0 if column == "#0" else 3].casefold())
+                            else (row[0] if column == "#0" else locations[key]).casefold())
                 if column == "position":
                     positioned_keys = [key for key in visible if rows[key][1] is not None]
                     visible = sorted(positioned_keys, key=order, reverse=sort["reverse"]) + [
@@ -1827,19 +1939,13 @@ class EditorGUI(tk.Tk):
                 else:
                     visible.sort(key=order, reverse=sort["reverse"])
             for key in visible:
-                name, _, position, location, _, tags = rows[key]
-                if key != "player" and self.model.marked_for_deletion(positioned[int(key)][0].object.ref):
-                    location = "Marked for deletion | " + location
-                tree.insert("", "end", iid=key, text=name, values=(position, location), tags=tags)
+                name, _, position, _, _, tags = rows[key]
+                tree.insert("", "end", iid=key, text=name, values=(position, locations[key]), tags=tags)
             if selection and tree.exists(selection[0]):
                 tree.selection_set(selection[0])
-            else:
-                selected_index["value"] = None
-                selected.set("Select a plotted point or list entry to inspect it.")
-                show_button.state(["disabled"])
-                move_button.state(["disabled"])
-                delete_button.configure(text="Delete selected...", state="disabled")
-            draw()
+                tree.focus(selection[0])
+                tree.see(selection[0])
+            select_from_list()
 
         def sort_rows(column):
             sort["reverse"] = not sort["reverse"] if sort["column"] == column else False
@@ -1888,6 +1994,15 @@ class EditorGUI(tk.Tk):
         ToolTip(move_button, "Stage moving this existing loose item next to the saved player. "
                 "Nothing is created or duplicated; the save changes only when you save.")
 
+        def toggle_owned():
+            selection = tree.selection()
+            if selection and selection[0] != "player":
+                ref = positioned[int(selection[0])][0].object.ref
+                self._change_owned([ref], not self.model.is_owned(ref), refresh)
+
+        owned_button = ttk.Button(actions, text="Mark as owned", command=toggle_owned, state="disabled")
+        owned_button.pack(side="left", padx=(0, 5))
+
         def delete_selected():
             selection = tree.selection()
             if not selection or selection[0] == "player":
@@ -1895,7 +2010,6 @@ class EditorGUI(tk.Tk):
             index = int(selection[0])
             if self._toggle_deletion(positioned[index][0].object.ref):
                 refresh()
-                select_item(index)
 
         delete_button = ttk.Button(actions, text="Delete selected...", command=delete_selected, state="disabled")
         delete_button.pack(side="left")
@@ -1906,9 +2020,13 @@ class EditorGUI(tk.Tk):
             show_button.state(["disabled"] if index == "player" else ["!disabled"])
             if index == "player":
                 move_button.state(["disabled"])
+                owned_button.configure(**self._owned_button_options(None))
                 delete_button.configure(text="Delete selected...", state="disabled")
             else:
                 item = positioned[index][0]
+                owned_button.configure(**self._owned_button_options(item.object.ref))
+                if self.model.deletion_lock(item.object.ref):
+                    text = f"{self._object_note(item.object.ref)} | {text}"
                 marked = self.model.marked_for_deletion(item.object.ref)
                 delete_button.configure(text="Unmark selected" if marked else "Delete selected...",
                                         state=self._delete_button_state(item.object.ref))
@@ -1927,8 +2045,12 @@ class EditorGUI(tk.Tk):
                 select_item("player" if selection[0] == "player" else int(selection[0]))
             else:
                 selected_index["value"] = None
+                selected.set("Select a plotted point or list entry to inspect it.")
+                show_button.state(["disabled"])
+                move_button.state(["disabled"])
+                owned_button.configure(**self._owned_button_options(None))
                 delete_button.configure(text="Delete selected...", state="disabled")
-                object_button.state(["disabled"])
+                draw()
 
         def select_from_plot(index):
             if not tree.exists(str(index)):
@@ -2110,7 +2232,7 @@ def main():
                 if not zoomed:
                     raise ValueError("The smoke-test window did not start maximized.")
                 source = app.storage.open(path)
-                app.model = EditorModel(source.content, source.document)
+                app.model = EditorModel.from_source(source)
                 for task in ("Player & Supplies", "Vehicles", "Saved Items", "Item Map", "World Cleanup", "Settings", "Mod Manager"):
                     app.show_task(task)
                     app.update()

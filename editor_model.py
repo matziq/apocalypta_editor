@@ -8,12 +8,14 @@ from collections.abc import Mapping
 from bulk_actions import (all_vehicles, maximize_items, maximize_player, stage_fixed_targets, stage_vehicle,
                           top_off_consumables)
 from es3_document import inspect_document
+from es3_parser import at
 from es3_scalars import _validate
+from es3_world import OwnedKeys
 from field_views import describe_fields
 
 
 class EditorModel:
-    def __init__(self, content: bytes, document=None):
+    def __init__(self, content: bytes, document=None, *, owned: OwnedKeys = frozenset()):
         self.content = content
         text = content.decode("utf-8")
         # Reuse a document already inspected from exactly these bytes (open or save gate).
@@ -24,6 +26,46 @@ class EditorModel:
         self.drafts: dict[str, str | bool | tuple] = {}
         self._planner = None
         self._delete_planner = None
+        self.owned = owned
+        world = self.document.world
+        self._identities = {
+            obj.ref: (obj.ref, obj.name) for obj in world.items + world.cars
+            if isinstance(obj.ref, str) and obj.ref.strip() and world.ref_counts[obj.ref] == 1
+            and (name := at(obj.object, "name")) is not None and name.kind == "string" and obj.name.strip()
+        }
+
+    @classmethod
+    def from_source(cls, source) -> EditorModel:
+        return cls(source.content, source.document, owned=source.owned)
+
+    def can_mark_owned(self, ref: str | None) -> bool:
+        return ref in self._identities
+
+    def ownership_keys(self, refs) -> OwnedKeys:
+        try:
+            return frozenset(self._identities[ref] for ref in refs)
+        except KeyError as exc:
+            raise ValueError("An Owned mark needs a unique saved reference and an exact instance name.") from exc
+
+    def is_owned(self, ref: str | None) -> bool:
+        return self._identities.get(ref) in self.owned
+
+    def deletion_lock(self, ref: str | None) -> str | None:
+        """Name the manually marked object that prevents deleting this object or group."""
+        if not self.owned:
+            return None
+        if self.is_owned(ref):
+            return self._identities[ref][1]
+        candidate = self.delete_planner.candidates.get(ref)
+        return candidate.group.owned_by if candidate and candidate.group else None
+
+    def set_owned(self, owned: OwnedKeys) -> int:
+        """Apply persisted marks immediately, canceling only conflicting deletion drafts."""
+        self.owned = owned
+        if self._delete_planner is None:
+            return 0
+        self._delete_planner.set_owned(owned)
+        return self._drop_blocked_deletes()
 
     def stage(self, identifier: str, value: str | bool) -> None:
         if identifier not in self.by_id or self.by_id[identifier]["type"] in ("move", "delete"):
@@ -37,7 +79,8 @@ class EditorModel:
         if self._delete_planner is None:
             from es3_delete import DEFAULT_RADIUS, DeletePlanner
             self._delete_planner = DeletePlanner(self.document.text, self.document.tree,
-                                                 radius=getattr(self, "delete_radius", DEFAULT_RADIUS))
+                                                 radius=getattr(self, "delete_radius", DEFAULT_RADIUS),
+                                                 owned=self.owned)
         return self._delete_planner
 
     def set_delete_radius(self, radius: float) -> None:
@@ -49,6 +92,9 @@ class EditorModel:
         self.delete_radius = radius
         if self._delete_planner is not None:
             self._delete_planner.set_radius(radius)
+        self._drop_blocked_deletes()
+
+    def _drop_blocked_deletes(self) -> int:
         planner = self.delete_planner
         dropped = []
         for ref in self.staged_deletes():
@@ -57,6 +103,7 @@ class EditorModel:
             if candidate is None or candidate.hard or (candidate.soft and not overridden):
                 dropped.append(ref)
         self.unstage_deletes(dropped)
+        return len(dropped)
 
     def stage_deletes(self, refs, override: bool = False) -> tuple[int, list[str]]:
         """Mark world objects (with their attached group) for deletion; return (marked, refusals).

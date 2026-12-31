@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from es3_modstate import PocketSlot, read_pocket_slots
 from es3_parser import Node, at
 
+# A saved reference and exact instance name stay together across array reordering and autosaves.
+OwnedKeys = frozenset[tuple[str, str]]
+
 KNOWN_SLOTS = {
     "6374689825314962276": "Bandage slot",
     "9124196666788711796": "First Aid Kit slot",

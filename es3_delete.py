@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 
 from es3_parser import Node, at, parse
 from es3_modstate import MAGAZINES_KEY, MERCHANTS_KEY, cleanup_history, magazine_history, read_mod_state
-from es3_world import RECORD_WRAPPER, SavedObject, WorldTransforms
+from es3_world import RECORD_WRAPPER, OwnedKeys, SavedObject, WorldTransforms
 
 DELETE_PREFIX = "delete:"
 CLEANUP_WRITES_ENABLED = True
@@ -108,6 +108,7 @@ class Group:
     keys: tuple[str, ...]
     hard: str | None
     soft: tuple[str, ...]
+    owned_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -132,11 +133,13 @@ class Candidate:
 
 
 class DeletePlanner:
-    def __init__(self, text: str, tree: Node | None = None, radius: float = DEFAULT_RADIUS):
+    def __init__(self, text: str, tree: Node | None = None, radius: float = DEFAULT_RADIUS,
+                 *, owned: OwnedKeys = frozenset()):
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
             raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.text = text
         self.radius = float(radius)
+        self.owned = owned
         self.tree = tree if tree is not None else parse(text)
         self.world = world = WorldTransforms(self.tree)
         transform = world.player_transform
@@ -315,7 +318,7 @@ class DeletePlanner:
         if id(root) in self._groups:
             return self._groups[id(root)]
         if id(root) in self._base_groups:
-            return self._with_radius(self._base_groups[id(root)])
+            return self._with_protections(self._base_groups[id(root)])
         members, queue = [], [root]
         while queue:
             obj = queue.pop()
@@ -454,16 +457,30 @@ class DeletePlanner:
             block("Deleting this could remove something right next to you: the player's or this object's saved position cannot be read.")
         base = Group(root, tuple(members), tuple(dict.fromkeys(keys)), hard, tuple(soft))
         self._base_groups[id(root)] = base
-        return self._with_radius(base)
+        return self._with_protections(base)
 
-    def _with_radius(self, base: Group) -> Group:
-        """Add the radius protection (the only radius-dependent part) to a radius-independent group."""
-        if id(base.root) in self._groups:
-            return self._groups[id(base.root)]
+    def _owned_member(self, group: Group) -> str | None:
+        for obj in group.members:
+            if (obj.ref, obj.name) in self.owned:
+                return obj.name
+        # A part marked in another snapshot may now exist only as a keyed owner record.
+        for key in group.keys:
+            owner = at(self.tree, key, "value", "objs", "owner")
+            ref = _value(at(owner, "_ES3Ref"))
+            name = _value(at(owner, "name")) or key
+            if (ref, name) in self.owned:
+                return name
+        return None
+
+    def _with_protections(self, base: Group) -> Group:
+        """Apply mutable protections without changing the cached structural checks."""
         distance = self.distance(base.root)
         group = (replace(base, soft=base.soft + (f"Within {self.radius:g} units of the player horizontally "
                                                  f"({distance:.0f}).",))
                  if distance is not None and distance < self.radius else base)
+        if self.owned and (name := self._owned_member(base)):
+            reason = f"An Owned mark on {name} prevents deletion of this entire group."
+            group = replace(group, owned_by=name, hard=reason + (f" {base.hard}" if base.hard else ""))
         self._groups[id(base.root)] = group
         return group
 
@@ -472,6 +489,13 @@ class DeletePlanner:
         if not MIN_RADIUS <= radius <= MAX_RADIUS:
             raise ValueError(f"The protection radius must be {MIN_RADIUS:g} to {MAX_RADIUS:g} units.")
         self.radius = float(radius)
+        self._refresh_protections()
+
+    def set_owned(self, owned: OwnedKeys) -> None:
+        self.owned = owned
+        self._refresh_protections()
+
+    def _refresh_protections(self) -> None:
         self._groups = {}
         self.candidates = {ref: self._judge(candidate.obj) for ref, candidate in self.candidates.items()}
 
@@ -515,16 +539,17 @@ def _prefab_refs(node: Node | None) -> set[str]:
     return {v.value for v in refs.props.values() if v.kind == "string" and v.value}
 
 
-def apply_deletes(text: str, refs, overrides=(), edited=(), tree: Node | None = None) -> str:
+def apply_deletes(text: str, refs, overrides=(), edited=(), tree: Node | None = None,
+                  *, owned: OwnedKeys = frozenset()) -> str:
     """Delete each chosen group (entries, own records, owned mod keys); verify or raise.
 
     refs: group root references. overrides: refs whose overridable protections the user approved.
     """
-    return apply_deletes_checked(text, refs, overrides, edited, tree)[0]
+    return apply_deletes_checked(text, refs, overrides, edited, tree, owned=owned)[0]
 
 
 def apply_deletes_checked(text: str, refs, overrides=(), edited=(),
-                          tree: Node | None = None) -> tuple[str, Node | None]:
+                          tree: Node | None = None, *, owned: OwnedKeys = frozenset()) -> tuple[str, Node | None]:
     """apply_deletes, also returning the verification parse of the result (None if nothing was deleted)."""
     refs, overrides, edited = set(refs), set(overrides), set(edited)
     if not refs:
@@ -533,7 +558,7 @@ def apply_deletes_checked(text: str, refs, overrides=(), edited=(),
         raise ValueError(CLEANUP_DISABLED_REASON)
     tree = tree if tree is not None else parse(text)
     # Staging enforces the chosen radius; the write re-checks at the minimum radius as a floor.
-    planner = DeletePlanner(text, tree, MIN_RADIUS)
+    planner = DeletePlanner(text, tree, MIN_RADIUS, owned=owned)
     groups: dict[int, Group] = {}
     for ref in refs:
         candidate = planner.candidates.get(ref)

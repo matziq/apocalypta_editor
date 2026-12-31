@@ -1103,6 +1103,161 @@ class NativeGuiTests(unittest.TestCase):
             finally:
                 app.destroy()
 
+    def test_manual_owned_vehicle_protects_parts_across_tasks_and_reopens(self):
+        from test_es3_delete import obj, save_text
+        data = json.loads(save_text())
+        car = data["newGOArray_Cars"]["value"]["array"][0]
+        data["newGOArray_Items"]["value"]["array"].append(
+            obj("wheel(Clone)22", "8200000001", "8200000002", parent=car["transformID"]))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("native_gui.messagebox.showerror", side_effect=AssertionError):
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = json.dumps(data).encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "profile", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("Vehicles")
+                row, = app.tree.get_children()
+                app.tree.selection_set(row)
+                app.update()
+                app.settings["autosave"] = True
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Delete selected...").invoke()
+                self.assertIsNotNone(app.pending_autosave)
+                self.button(app, "Mark as owned").invoke()
+                app.update()
+                self.assertFalse(app.model.changes())
+                self.assertIsNone(app.pending_autosave)
+                self.assertIn("Owned", app.tree.set(row, "location"))
+                self.assertTrue(self.button(app, "Delete selected...").instate(["disabled"]))
+                app.open_path(path)
+                app.filter_var.set("owned")
+                app._refresh_tree()
+                self.assertEqual(app.tree.get_children(), (row,))
+                app.show_task("Saved Items")
+                app.tree.selection_set("item|item:8200000001:6")
+                app.update()
+                self.assertTrue(self.button(app, "Delete selected...").instate(["disabled"]))
+                app.show_task("Item Map")
+                tree = self.descendant(app.task_frame, "Treeview")
+                tree.selection_set("player")
+                app.update()
+                self.assertTrue(self.button(app, "Mark as owned").instate(["disabled"]))
+                tree.selection_set("6")
+                app.update()
+                self.assertTrue(self.button(app, "Delete selected...").instate(["disabled"]))
+                self.assertIn(car["name"], tree.set("6", "location"))
+                self.button(app, "Mark as owned").invoke()
+                app.update()
+                self.assertIn("Owned", tree.set("6", "location"))
+                self.descendant(app.task_frame, "TEntry").insert(0, "owned")
+                self.assertEqual(tree.get_children(), ("6",))
+                with patch("native_gui.messagebox.askyesno", return_value=False) as ask:
+                    self.button(app, "Remove owned mark...").invoke()
+                    self.assertEqual(ask.call_args.kwargs["default"], "no")
+                self.assertTrue(app.model.is_owned("8200000001"))
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Remove owned mark...").invoke()
+                app.update()
+                self.assertEqual(tree.get_children(), ())
+                self.assertFalse(app.model.is_owned("8200000001"))
+                self.assertTrue(app.model.is_owned("8000000001"))
+                self.assertTrue(self.button(app, "Mark as owned").instate(["disabled"]))
+                app.model.stage("item:3000000001:1:Quantity", "6")
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    app.reset_drafts()
+                self.assertTrue(app.model.is_owned("8000000001"))
+                self.assertEqual(app.model.changes(), {})
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                app.destroy()
+
+    def test_cleanup_manual_owned_multi_select_and_safe_bulk_delete(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = save_text().encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "profile", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("World Cleanup")
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo = self.descendant(app.task_frame, "TCombobox")
+                combo.set("All")
+                combo.event_generate("<<ComboboxSelected>>")
+                tree = self.descendant(app.task_frame, "Treeview")
+                refs = ("3000000001", "6000000001")
+                tree.selection_set(refs)
+                app.update()
+                self.button(app, "Mark as owned").invoke()
+                for ref in (*refs, "5000000001"):
+                    self.assertIn("Owned", tree.set(ref, "status"))
+                    self.assertTrue(tree.set(ref, "status").startswith("Blocked"))
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Delete all shown...").invoke()
+                self.assertEqual(app.model.staged_deletes(), {"2000000001"})
+                search = self.descendant(app.task_frame, "TEntry")
+                search.insert(0, "Owned")
+                self.assertEqual(set(tree.get_children()), set(refs))
+                search.delete(0, "end")
+                self.descendant(app.task_frame, "TCheckbutton").invoke()
+                combo.set("Owned")
+                combo.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(set(tree.get_children()), set(refs))
+                tree.selection_set(refs)
+                app.update()
+                app.change_font(10)
+                app.dark_var.set(True)
+                app.set_appearance()
+                app.update()
+                self.assertEqual(set(tree.selection()), set(refs))
+                self.assertTrue(self.button(app, "Remove owned mark...").instate(["!disabled"]))
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Remove owned mark...").invoke()
+                self.assertEqual(tree.get_children(), ())
+                self.assertIsNone(app.model.delete_planner.reason("3000000001"))
+                self.assertTrue(app.model.delete_planner.candidates["5000000001"].overridable)
+                self.assertEqual(app.model.staged_deletes(), {"2000000001"})
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                app.destroy()
+
+    def test_failed_owned_mark_cancels_the_pending_delete_before_autosave(self):
+        from test_es3_delete import save_text
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "SaveGame1.es3"
+            original = save_text().encode()
+            path.write_bytes(original)
+            app = EditorGUI(root / "settings.json", root / "profile", startup_path=path, discover_latest=False)
+            app.withdraw()
+            try:
+                app.update()
+                app.show_task("Saved Items")
+                app.tree.selection_set("item|item:3000000001:1")
+                app.update()
+                app.settings["autosave"] = True
+                with patch("native_gui.messagebox.askyesno", return_value=True):
+                    self.button(app, "Delete selected...").invoke()
+                self.assertIsNotNone(app.pending_autosave)
+                with patch("preferences.update_owned", side_effect=OSError("read-only")), \
+                        patch("native_gui.messagebox.showerror") as error:
+                    self.button(app, "Mark as owned").invoke()
+                self.assertIn("read-only", error.call_args.args[1])
+                self.assertIn("canceled", error.call_args.args[1])
+                self.assertIsNone(app.pending_autosave)
+                self.assertFalse(app.model.is_owned("3000000001"))
+                self.assertFalse(app.model.changes())
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                app.destroy()
+
     def test_protected_confirmation_pauses_and_resumes_pending_autosave(self):
         from test_es3_delete import save_text
         with tempfile.TemporaryDirectory() as directory:
